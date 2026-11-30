@@ -25,20 +25,29 @@
 package sun.nio.ch;
 
 import java.io.IOException;
+import jdk.internal.util.OSVersion;
 
 /**
- * Default PollerProvider for Windows based on wepoll.
+ * Default PollerProvider for Windows using select on XP and wepoll on Vista or later.
  */
 class DefaultPollerProvider extends PollerProvider {
-    DefaultPollerProvider() { }
+    static boolean useSelectPoller() {
+        return OSVersion.current().major() < 6;
+    }
+
+    private static Poller createPoller(boolean read) throws IOException {
+        if (useSelectPoller())
+            return new SelectPoller(read);
+        return new WEPollPoller(read);
+    }
 
     @Override
     Poller readPoller() throws IOException {
-        return new WEPollPoller(true);
+        return createPoller(true);
     }
 
     @Override
     Poller writePoller() throws IOException {
-        return new WEPollPoller(false);
+        return createPoller(false);
     }
 }
