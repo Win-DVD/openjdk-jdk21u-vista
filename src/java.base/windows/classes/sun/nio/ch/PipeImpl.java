@@ -82,8 +82,13 @@ class PipeImpl
         @Override
         public Void run() throws IOException {
             LoopbackConnector connector = new LoopbackConnector();
-            connector.run();
-            if (ioe instanceof ClosedByInterruptException) {
+            // Bootstrapping the select poller can itself require a loopback pipe.
+            boolean needsPlatformThread = Thread.currentThread().isVirtual()
+                    && DefaultPollerProvider.useSelectPoller();
+            if (!needsPlatformThread)
+                connector.run();
+            if (needsPlatformThread || ioe instanceof ClosedByInterruptException) {
+                boolean interrupted = ioe instanceof ClosedByInterruptException;
                 ioe = null;
                 Thread connThread = new Thread(connector) {
                     @Override
@@ -94,9 +99,12 @@ class PipeImpl
                     try {
                         connThread.join();
                         break;
-                    } catch (InterruptedException ex) {}
+                    } catch (InterruptedException ex) {
+                        interrupted = true;
+                    }
                 }
-                Thread.currentThread().interrupt();
+                if (interrupted)
+                    Thread.currentThread().interrupt();
             }
 
             if (ioe != null)
