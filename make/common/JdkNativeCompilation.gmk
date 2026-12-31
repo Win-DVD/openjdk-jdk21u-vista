@@ -245,6 +245,12 @@ define SetupJdkExecutableBody
       -I$(TOPDIR)/src/java.base/windows/native/common \
       $$($1_EXTRA_RCFLAGS)
 
+  ifeq ($(TOOLCHAIN_TYPE), microsoft)
+    ifneq ($$(filter javaw jconsole jaccessinspector jaccessinspector-32 jaccesswalker jaccesswalker-32 jpackageapplauncherw msiwrapper, $$($1_NAME)), )
+      $1_LDFLAGS := $$(subst -subsystem:console,-subsystem:windows,$$($1_LDFLAGS))
+    endif
+  endif
+
   # Since we reuse the rule name ($1), all our arguments will pass through.
   # We lose in transparency, but gain in brevity in this call...
   $$(eval $$(call SetupNativeCompilation, $1))

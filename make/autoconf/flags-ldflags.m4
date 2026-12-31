@@ -89,7 +89,7 @@ AC_DEFUN([FLAGS_SETUP_LDFLAGS_HELPER],
   elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
     BASIC_LDFLAGS="-nologo -opt:ref"
     BASIC_LDFLAGS_JDK_ONLY="-incremental:no"
-    BASIC_LDFLAGS_JVM_ONLY="-opt:icf,8 -subsystem:windows"
+    BASIC_LDFLAGS_JVM_ONLY="-opt:icf,8"
   fi
 
   if (test "x$TOOLCHAIN_TYPE" = xgcc || test "x$TOOLCHAIN_TYPE" = xclang) \
@@ -200,6 +200,15 @@ AC_DEFUN([FLAGS_SETUP_LDFLAGS_CPU_DEP],
     fi
     if test "x${OPENJDK_$1_CPU}" = "xx86"; then
       $1_CPU_LDFLAGS="-safeseh"
+      $1_CPU_EXECUTABLE_LDFLAGS="${$1_CPU_EXECUTABLE_LDFLAGS} -subsystem:console,5.01"
+      $1_CPU_LIBRARY_LDFLAGS="-subsystem:windows,5.01"
+      $1_CPU_LDFLAGS_JVM_ONLY="-subsystem:windows,5.01"
+    elif test "x${OPENJDK_$1_CPU}" = "xx86_64"; then
+      $1_CPU_EXECUTABLE_LDFLAGS="${$1_CPU_EXECUTABLE_LDFLAGS} -subsystem:console,5.02"
+      $1_CPU_LIBRARY_LDFLAGS="-subsystem:windows,5.02"
+      $1_CPU_LDFLAGS_JVM_ONLY="-subsystem:windows,5.02"
+    else
+      $1_CPU_LDFLAGS_JVM_ONLY="-subsystem:windows"
     fi
   fi
 
@@ -215,7 +224,7 @@ AC_DEFUN([FLAGS_SETUP_LDFLAGS_CPU_DEP],
   LDFLAGS_JDK_COMMON="$BASIC_LDFLAGS $BASIC_LDFLAGS_JDK_ONLY \
       $OS_LDFLAGS $DEBUGLEVEL_LDFLAGS_JDK_ONLY ${$2EXTRA_LDFLAGS}"
   $2LDFLAGS_JDKLIB="$LDFLAGS_JDK_COMMON $BASIC_LDFLAGS_JDK_LIB_ONLY \
-      ${$1_LDFLAGS_JDK_LIBPATH} $SHARED_LIBRARY_FLAGS \
+      ${$1_CPU_LIBRARY_LDFLAGS} ${$1_LDFLAGS_JDK_LIBPATH} $SHARED_LIBRARY_FLAGS \
       $REPRODUCIBLE_LDFLAGS $FILE_MACRO_LDFLAGS"
   $2LDFLAGS_JDKEXE="$LDFLAGS_JDK_COMMON $EXECUTABLE_LDFLAGS \
       ${$1_CPU_EXECUTABLE_LDFLAGS} $REPRODUCIBLE_LDFLAGS $FILE_MACRO_LDFLAGS"
