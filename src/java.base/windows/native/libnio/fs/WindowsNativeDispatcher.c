@@ -41,33 +41,12 @@
 #include "sun_nio_fs_WindowsNativeDispatcher.h"
 
 // CreateSymbolicLinkW
-static BOOLEAN WINAPI
-CompatCreateSymbolicLinkW(LPCWSTR lpSymlinkFileName,
-                          LPCWSTR lpTargetFileName,
-                          DWORD   dwFlags)
+static __inline BOOLEAN WINAPI
+CompatCreateSymbolicLinkW_Fallback(
+    LPCWSTR lpSymlinkFileName,
+    LPCWSTR lpTargetFileName,
+    DWORD   dwFlags)
 {
-    typedef BOOLEAN (WINAPI *PFN_CreateSymbolicLinkW)(LPCWSTR, LPCWSTR, DWORD);
-
-    static PFN_CreateSymbolicLinkW pCreateSymbolicLinkW = NULL;
-    static LONG initState_CSLW = 0;
-
-    if (InterlockedCompareExchange(&initState_CSLW, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pCreateSymbolicLinkW = (PFN_CreateSymbolicLinkW)
-                GetProcAddress(hKernel32, "CreateSymbolicLinkW");
-        }
-        InterlockedExchange(&initState_CSLW, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_CSLW, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pCreateSymbolicLinkW != NULL) {
-        return pCreateSymbolicLinkW(lpSymlinkFileName, lpTargetFileName, dwFlags);
-    }
-
     (void)dwFlags;
 
     if (lpSymlinkFileName == NULL || lpTargetFileName == NULL) {
@@ -78,100 +57,140 @@ CompatCreateSymbolicLinkW(LPCWSTR lpSymlinkFileName,
     SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
     return FALSE;
 }
+
+static __inline BOOLEAN WINAPI
+CompatCreateSymbolicLinkW(
+    LPCWSTR lpSymlinkFileName,
+    LPCWSTR lpTargetFileName,
+    DWORD   dwFlags)
+{
+    typedef BOOLEAN (WINAPI *PFN_CreateSymbolicLinkW)(LPCWSTR, LPCWSTR, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_CreateSymbolicLinkW pCreateSymbolicLinkW = NULL;
+    PFN_CreateSymbolicLinkW fn =
+        __atomic_load_n(&pCreateSymbolicLinkW, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_CreateSymbolicLinkW resolved = hKernel32
+            ? (PFN_CreateSymbolicLinkW)(void (*)(void))GetProcAddress(
+                  hKernel32, "CreateSymbolicLinkW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatCreateSymbolicLinkW_Fallback;
+        }
+
+        __atomic_store_n(&pCreateSymbolicLinkW, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pCreateSymbolicLinkW = NULL;
+    PFN_CreateSymbolicLinkW fn =
+        (PFN_CreateSymbolicLinkW)pCreateSymbolicLinkW;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "CreateSymbolicLinkW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatCreateSymbolicLinkW_Fallback;
+        }
+
+        InterlockedExchangePointer(&pCreateSymbolicLinkW, resolved);
+        fn = (PFN_CreateSymbolicLinkW)resolved;
+    }
+#endif
+
+    return fn(lpSymlinkFileName, lpTargetFileName, dwFlags);
+}
 // end CreateSymbolicLinkW
 
 // GetFinalPathNameByHandleW
-static DWORD WINAPI
-CompatGetFinalPathNameByHandleW(HANDLE hFile,
-                                LPWSTR lpszFilePath,
-                                DWORD cchFilePath,
-                                DWORD dwFlags)
+static __inline DWORD WINAPI
+CompatGetFinalPathNameByHandleW_Fallback(
+    HANDLE hFile,
+    LPWSTR lpszFilePath,
+    DWORD cchFilePath,
+    DWORD dwFlags)
 {
-    typedef DWORD (WINAPI *PFN_GetFinalPathNameByHandleW)(HANDLE, LPWSTR, DWORD, DWORD);
+    typedef LONG NTSTATUS;
+    typedef struct _COMPAT_GFP_UNICODE_STRING {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR  Buffer;
+    } COMPAT_GFP_UNICODE_STRING;
+    typedef struct _COMPAT_GFP_OBJECT_NAME_INFORMATION {
+        COMPAT_GFP_UNICODE_STRING Name;
+    } COMPAT_GFP_OBJECT_NAME_INFORMATION;
+    typedef NTSTATUS (NTAPI *PFN_NtQueryObject)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 
-    static PFN_GetFinalPathNameByHandleW pGetFinalPathNameByHandleW = NULL;
-    static LONG initState_GFPHBH = 0;
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_NtQueryObject pNtQueryObject = NULL;
+    PFN_NtQueryObject fnQuery = __atomic_load_n(&pNtQueryObject, __ATOMIC_ACQUIRE);
 
-    if (InterlockedCompareExchange(&initState_GFPHBH, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pGetFinalPathNameByHandleW = (PFN_GetFinalPathNameByHandleW)
-                GetProcAddress(hKernel32, "GetFinalPathNameByHandleW");
-        }
-        InterlockedExchange(&initState_GFPHBH, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_GFPHBH, 2, 2) != 2) {
-            SwitchToThread();
-        }
+    if (fnQuery == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        fnQuery = hNtdll
+            ? (PFN_NtQueryObject)(void (*)(void))GetProcAddress(hNtdll, "NtQueryObject")
+            : NULL;
+        __atomic_store_n(&pNtQueryObject, fnQuery, __ATOMIC_RELEASE);
     }
+#else
+    static PVOID volatile pNtQueryObject = NULL;
+    PFN_NtQueryObject fnQuery = (PFN_NtQueryObject)pNtQueryObject;
 
-    if (pGetFinalPathNameByHandleW != NULL) {
-        return pGetFinalPathNameByHandleW(hFile, lpszFilePath, cchFilePath, dwFlags);
+    if (fnQuery == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PVOID resolvedQuery = hNtdll ? (PVOID)GetProcAddress(hNtdll, "NtQueryObject") : NULL;
+        InterlockedExchangePointer(&pNtQueryObject, resolvedQuery);
+        fnQuery = (PFN_NtQueryObject)resolvedQuery;
     }
+#endif
 
-    (void)dwFlags;
+    COMPAT_GFP_OBJECT_NAME_INFORMATION* oni = NULL;
+    ULONG bufSize = 1024;
+    ULONG need = 0;
+    NTSTATUS st;
+    DWORD ntLen;
+    WCHAR* ntPath;
+    WCHAR* finalPath = NULL;
+    DWORD outChars;
 
     if (hFile == NULL || hFile == INVALID_HANDLE_VALUE) {
         SetLastError(ERROR_INVALID_HANDLE);
         return 0;
     }
 
-    typedef LONG NTSTATUS;
-    typedef struct _UNICODE_STRING {
-        USHORT Length;
-        USHORT MaximumLength;
-        PWSTR  Buffer;
-    } UNICODE_STRING;
-
-    typedef struct _OBJECT_NAME_INFORMATION {
-        UNICODE_STRING Name;
-    } OBJECT_NAME_INFORMATION;
-
-    typedef enum _OBJECT_INFORMATION_CLASS {
-        ObjectNameInformation = 1
-    } OBJECT_INFORMATION_CLASS;
-
-    typedef NTSTATUS (NTAPI *PFN_NtQueryObject)(
-        HANDLE, OBJECT_INFORMATION_CLASS, PVOID, ULONG, PULONG);
-
-    static PFN_NtQueryObject pNtQueryObject = NULL;
-    static LONG initState_NQO = 0;
-
-    if (InterlockedCompareExchange(&initState_NQO, 1, 0) == 0) {
-        HMODULE hNtdll = GetModuleHandle(TEXT("NTDLL.DLL"));
-        if (hNtdll) {
-            pNtQueryObject = (PFN_NtQueryObject)
-                GetProcAddress(hNtdll, "NtQueryObject");
-        }
-        InterlockedExchange(&initState_NQO, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_NQO, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pNtQueryObject == NULL) {
+    if (fnQuery == NULL) {
         SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
         return 0;
     }
 
-    ULONG need = 0;
-    NTSTATUS st = pNtQueryObject(hFile, ObjectNameInformation, NULL, 0, &need);
-
-    if ((ULONG)st != 0xC0000004UL || need == 0) {
-        SetLastError(ERROR_GEN_FAILURE);
-        return 0;
-    }
-
-    OBJECT_NAME_INFORMATION* oni = (OBJECT_NAME_INFORMATION*)malloc(need);
-    if (oni == NULL) {
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return 0;
-    }
-
-    st = pNtQueryObject(hFile, ObjectNameInformation, oni, need, &need);
-    if (st < 0) {
+    for (;;) {
+        oni = (COMPAT_GFP_OBJECT_NAME_INFORMATION*)malloc(bufSize);
+        if (oni == NULL) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        need = 0;
+        st = fnQuery(hFile, 1UL, oni, bufSize, &need);
+        if (st >= 0) {
+            break;
+        }
         free(oni);
+        oni = NULL;
+        if ((ULONG)st == 0xC0000004UL || (ULONG)st == 0x80000005UL || (ULONG)st == 0xC0000023UL) {
+            ULONG nextSize = (need > bufSize) ? need : (bufSize * 2);
+            if (nextSize <= bufSize || nextSize > 262144UL) {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            bufSize = nextSize;
+            continue;
+        }
         SetLastError(ERROR_GEN_FAILURE);
         return 0;
     }
@@ -182,33 +201,63 @@ CompatGetFinalPathNameByHandleW(HANDLE hFile,
         return 0;
     }
 
-    DWORD ntLen = (DWORD)(oni->Name.Length / sizeof(WCHAR));
-    WCHAR* ntPath = (WCHAR*)malloc((ntLen + 1) * sizeof(WCHAR));
+    ntLen = (DWORD)(oni->Name.Length / sizeof(WCHAR));
+    ntPath = (WCHAR*)malloc(((size_t)ntLen + 1) * sizeof(WCHAR));
     if (ntPath == NULL) {
         free(oni);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
 
-    memcpy(ntPath, oni->Name.Buffer, ntLen * sizeof(WCHAR));
+    memcpy(ntPath, oni->Name.Buffer, (size_t)ntLen * sizeof(WCHAR));
     ntPath[ntLen] = L'\0';
-
     free(oni);
 
-    WCHAR* finalPath = NULL;
-
-    if (wcsncmp(ntPath, L"\\Device\\Mup\\", 12) == 0) {
+    if ((dwFlags & 0x2UL) != 0) {
+        finalPath = ntPath;
+        ntPath = NULL;
+    } else if (_wcsnicmp(ntPath, L"\\Device\\Mup\\", 12) == 0) {
         const WCHAR* tail = ntPath + 12;
         size_t tailLen = wcslen(tail);
-        size_t outLen = 8 + tailLen; /* "\\?\UNC\" */
-        finalPath = (WCHAR*)malloc((outLen + 1) * sizeof(WCHAR));
-        if (finalPath) {
-            wcscpy(finalPath, L"\\\\?\\UNC\\");
-            wcscat(finalPath, tail);
+        if ((dwFlags & 0x4UL) != 0) {
+            finalPath = (WCHAR*)malloc((1 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                finalPath[0] = L'\\';
+                memcpy(finalPath + 1, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
+        } else {
+            finalPath = (WCHAR*)malloc((8 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                memcpy(finalPath, L"\\\\?\\UNC\\", 8 * sizeof(WCHAR));
+                memcpy(finalPath + 8, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
+        }
+    } else if (_wcsnicmp(ntPath, L"\\Device\\LanmanRedirector\\", 25) == 0) {
+        const WCHAR* tail = ntPath + 25;
+        size_t tailLen;
+        if (tail[0] == L';') {
+            const WCHAR* slash = wcschr(tail, L'\\');
+            if (slash != NULL) {
+                tail = slash + 1;
+            }
+        }
+        tailLen = wcslen(tail);
+        if ((dwFlags & 0x4UL) != 0) {
+            finalPath = (WCHAR*)malloc((1 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                finalPath[0] = L'\\';
+                memcpy(finalPath + 1, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
+        } else {
+            finalPath = (WCHAR*)malloc((8 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                memcpy(finalPath, L"\\\\?\\UNC\\", 8 * sizeof(WCHAR));
+                memcpy(finalPath + 8, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
         }
     } else {
         WCHAR drives[512];
-        DWORD dlen = GetLogicalDriveStringsW((DWORD)(sizeof(drives) / sizeof(drives[0])), drives);
+        DWORD dlen = GetLogicalDriveStringsW((DWORD)(sizeof(drives) / sizeof(drives[0])) - 1, drives);
         if (dlen != 0 && dlen < (DWORD)(sizeof(drives) / sizeof(drives[0]))) {
             WCHAR* p = drives;
             while (*p) {
@@ -221,18 +270,24 @@ CompatGetFinalPathNameByHandleW(HANDLE hFile,
 
                 if (QueryDosDeviceW(drive, dev, (DWORD)(sizeof(dev) / sizeof(dev[0]))) != 0) {
                     size_t devLen = wcslen(dev);
-                    if (devLen > 0 && wcsncmp(ntPath, dev, devLen) == 0) {
+                    if (devLen > 0 &&
+                        _wcsnicmp(ntPath, dev, devLen) == 0 &&
+                        (ntPath[devLen] == L'\\' || ntPath[devLen] == L'\0')) {
                         const WCHAR* tail = ntPath + devLen;
                         size_t tailLen = wcslen(tail);
-
-                        size_t outLen = 4 /* \\?\ */ + 2 /* C: */ + tailLen;
-                        finalPath = (WCHAR*)malloc((outLen + 1) * sizeof(WCHAR));
-                        if (finalPath) {
-                            wcscpy(finalPath, L"\\\\?\\");
-                            finalPath[4] = drive[0];
-                            finalPath[5] = L':';
-                            finalPath[6] = L'\0';
-                            wcscat(finalPath, tail);
+                        if ((dwFlags & 0x4UL) != 0) {
+                            finalPath = (WCHAR*)malloc((tailLen + 1) * sizeof(WCHAR));
+                            if (finalPath != NULL) {
+                                memcpy(finalPath, tail, (tailLen + 1) * sizeof(WCHAR));
+                            }
+                        } else {
+                            finalPath = (WCHAR*)malloc((6 + tailLen + 1) * sizeof(WCHAR));
+                            if (finalPath != NULL) {
+                                memcpy(finalPath, L"\\\\?\\", 4 * sizeof(WCHAR));
+                                finalPath[4] = drive[0];
+                                finalPath[5] = L':';
+                                memcpy(finalPath + 6, tail, (tailLen + 1) * sizeof(WCHAR));
+                            }
                         }
                         break;
                     }
@@ -243,14 +298,16 @@ CompatGetFinalPathNameByHandleW(HANDLE hFile,
         }
     }
 
-    free(ntPath);
+    if (ntPath != NULL) {
+        free(ntPath);
+    }
 
     if (finalPath == NULL) {
         SetLastError(ERROR_GEN_FAILURE);
         return 0;
     }
 
-    DWORD outChars = (DWORD)wcslen(finalPath);
+    outChars = (DWORD)wcslen(finalPath);
 
     if (lpszFilePath == NULL || cchFilePath == 0 || cchFilePath <= outChars) {
         free(finalPath);
@@ -258,16 +315,65 @@ CompatGetFinalPathNameByHandleW(HANDLE hFile,
         return outChars + 1;
     }
 
-    memcpy(lpszFilePath, finalPath, outChars * sizeof(WCHAR));
+    memcpy(lpszFilePath, finalPath, (size_t)outChars * sizeof(WCHAR));
     lpszFilePath[outChars] = L'\0';
 
     free(finalPath);
     return outChars;
 }
+
+static __inline DWORD WINAPI
+CompatGetFinalPathNameByHandleW(
+    HANDLE hFile,
+    LPWSTR lpszFilePath,
+    DWORD cchFilePath,
+    DWORD dwFlags)
+{
+    typedef DWORD (WINAPI *PFN_GetFinalPathNameByHandleW)(HANDLE, LPWSTR, DWORD, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetFinalPathNameByHandleW pGetFinalPathNameByHandleW = NULL;
+    PFN_GetFinalPathNameByHandleW fn =
+        __atomic_load_n(&pGetFinalPathNameByHandleW, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetFinalPathNameByHandleW resolved = hKernel32
+            ? (PFN_GetFinalPathNameByHandleW)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetFinalPathNameByHandleW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetFinalPathNameByHandleW_Fallback;
+        }
+
+        __atomic_store_n(&pGetFinalPathNameByHandleW, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetFinalPathNameByHandleW = NULL;
+    PFN_GetFinalPathNameByHandleW fn =
+        (PFN_GetFinalPathNameByHandleW)pGetFinalPathNameByHandleW;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetFinalPathNameByHandleW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetFinalPathNameByHandleW_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetFinalPathNameByHandleW, resolved);
+        fn = (PFN_GetFinalPathNameByHandleW)resolved;
+    }
+#endif
+
+    return fn(hFile, lpszFilePath, cchFilePath, dwFlags);
+}
 // end GetFinalPathNameByHandleW
 
 // FindFirstStreamW
-
 #define FFSW_STREAM_INFO_CLASS 22
 
 typedef struct {
@@ -285,71 +391,98 @@ typedef struct FFSW_CONTEXT_tag {
     DWORD dataSize;
 } FFSW_CONTEXT;
 
-static LONG          g_ffsw_lock = 0;
-static FFSW_CONTEXT* g_ffsw_head = NULL;
+static volatile LONG g_ffsw_lock = 0;
+static FFSW_CONTEXT* volatile g_ffsw_head = NULL;
 
-static VOID
+static __inline VOID
+CompatFFSW_Lock(void)
+{
+    unsigned int spins = 0;
+    while (InterlockedCompareExchange(&g_ffsw_lock, 1, 0) != 0) {
+        if (spins < 32) {
+            spins++;
+            YieldProcessor();
+        } else if (!SwitchToThread()) {
+            Sleep(1);
+        }
+    }
+}
+
+static __inline VOID
+CompatFFSW_Unlock(void)
+{
+    InterlockedExchange(&g_ffsw_lock, 0);
+}
+
+static __inline VOID
 CompatFFSW_FillData(const FFSW_STREAM_INFO* entry, WIN32_FIND_STREAM_DATA* data)
 {
-    DWORD cchName = entry->StreamNameLength / sizeof(WCHAR);
-    DWORD cchMax  = (sizeof(data->cStreamName) / sizeof(WCHAR)) - 1;
-    if (cchName > cchMax) cchName = cchMax;
+    DWORD cchName = entry->StreamNameLength / (DWORD)sizeof(WCHAR);
+    DWORD cchMax  = (DWORD)(sizeof(data->cStreamName) / sizeof(WCHAR)) - 1;
+    if (cchName > cchMax) {
+        cchName = cchMax;
+    }
     data->StreamSize = entry->StreamSize;
-    wcsncpy(data->cStreamName, entry->StreamName, cchName);
+    memcpy(data->cStreamName, entry->StreamName, (size_t)cchName * sizeof(WCHAR));
     data->cStreamName[cchName] = 0;
 }
 
-static VOID
-CompatFFSW_Unregister(FFSW_CONTEXT* ctx)
+static __inline HANDLE WINAPI
+CompatFindFirstStreamW_Fallback(
+    LPCWSTR            lpFileName,
+    STREAM_INFO_LEVELS InfoLevel,
+    LPVOID             lpFindStreamData,
+    DWORD              dwFlags)
 {
-    FFSW_CONTEXT** pp;
+    typedef struct _COMPAT_FFSW_IO_STATUS_BLOCK {
+        LONG Status;
+        ULONG_PTR Information;
+    } COMPAT_FFSW_IO_STATUS_BLOCK;
+    typedef LONG (NTAPI *PFN_NtQueryInformationFile)(
+        HANDLE, COMPAT_FFSW_IO_STATUS_BLOCK*, PVOID, ULONG, ULONG);
+    typedef ULONG (WINAPI *PFN_RtlNtStatusToDosError)(LONG);
 
-    while (InterlockedCompareExchange(&g_ffsw_lock, 1, 0) != 0) {
-        SwitchToThread();
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_NtQueryInformationFile pNtQueryInformationFile = NULL;
+    static PFN_RtlNtStatusToDosError pRtlNtStatusToDosError = NULL;
+    PFN_NtQueryInformationFile fnQuery = __atomic_load_n(&pNtQueryInformationFile, __ATOMIC_ACQUIRE);
+    PFN_RtlNtStatusToDosError fnErr = __atomic_load_n(&pRtlNtStatusToDosError, __ATOMIC_ACQUIRE);
+
+    if (fnQuery == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        fnQuery = hNtdll
+            ? (PFN_NtQueryInformationFile)(void (*)(void))GetProcAddress(hNtdll, "NtQueryInformationFile")
+            : NULL;
+        fnErr = hNtdll
+            ? (PFN_RtlNtStatusToDosError)(void (*)(void))GetProcAddress(hNtdll, "RtlNtStatusToDosError")
+            : NULL;
+        __atomic_store_n(&pRtlNtStatusToDosError, fnErr, __ATOMIC_RELEASE);
+        __atomic_store_n(&pNtQueryInformationFile, fnQuery, __ATOMIC_RELEASE);
     }
-    pp = &g_ffsw_head;
-    while (*pp) {
-        if (*pp == ctx) {
-            *pp = ctx->next;
-            break;
-        }
-        pp = &(*pp)->next;
+#else
+    static PVOID volatile pNtQueryInformationFile = NULL;
+    static PVOID volatile pRtlNtStatusToDosError = NULL;
+    PFN_NtQueryInformationFile fnQuery = (PFN_NtQueryInformationFile)pNtQueryInformationFile;
+    PFN_RtlNtStatusToDosError fnErr = (PFN_RtlNtStatusToDosError)pRtlNtStatusToDosError;
+
+    if (fnQuery == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PVOID resolvedQuery = hNtdll ? (PVOID)GetProcAddress(hNtdll, "NtQueryInformationFile") : NULL;
+        PVOID resolvedErr = hNtdll ? (PVOID)GetProcAddress(hNtdll, "RtlNtStatusToDosError") : NULL;
+        InterlockedExchangePointer(&pRtlNtStatusToDosError, resolvedErr);
+        InterlockedExchangePointer(&pNtQueryInformationFile, resolvedQuery);
+        fnQuery = (PFN_NtQueryInformationFile)resolvedQuery;
+        fnErr = (PFN_RtlNtStatusToDosError)resolvedErr;
     }
-    InterlockedExchange(&g_ffsw_lock, 0);
+#endif
 
-    HeapFree(GetProcessHeap(), 0, ctx->buffer);
-    HeapFree(GetProcessHeap(), 0, ctx);
-}
-
-static HANDLE WINAPI
-CompatFindFirstStreamW(LPCWSTR            lpFileName,
-                       STREAM_INFO_LEVELS InfoLevel,
-                       LPVOID             lpFindStreamData,
-                       DWORD              dwFlags)
-{
-    typedef HANDLE (WINAPI *PFN_FindFirstStreamW)(LPCWSTR, DWORD, LPVOID, DWORD);
-    typedef LONG   (NTAPI *PFN_NtQueryInformationFile)(HANDLE, PVOID, PVOID, ULONG, ULONG);
-    typedef ULONG  (NTAPI *PFN_RtlNtStatusToDosError)(LONG);
-
-    static PFN_FindFirstStreamW pFindFirstStreamW = NULL;
-    static LONG initState_FFSW = 0;
-
-    if (InterlockedCompareExchange(&initState_FFSW, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pFindFirstStreamW = (PFN_FindFirstStreamW)
-                GetProcAddress(hKernel32, "FindFirstStreamW");
-        }
-        InterlockedExchange(&initState_FFSW, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_FFSW, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pFindFirstStreamW != NULL) {
-        return pFindFirstStreamW(lpFileName, (DWORD)InfoLevel, lpFindStreamData, dwFlags);
-    }
+    HANDLE hFile;
+    BYTE*  buf;
+    DWORD  bufSize;
+    COMPAT_FFSW_IO_STATUS_BLOCK iosb;
+    LONG status;
+    FFSW_STREAM_INFO* first;
+    FFSW_CONTEXT* ctx;
 
     if (lpFileName == NULL || lpFindStreamData == NULL ||
         InfoLevel != FindStreamInfoStandard || dwFlags != 0) {
@@ -357,150 +490,154 @@ CompatFindFirstStreamW(LPCWSTR            lpFileName,
         return INVALID_HANDLE_VALUE;
     }
 
-    {
-        HMODULE hNtdll;
-        PFN_NtQueryInformationFile pNtQueryInformationFile;
-        PFN_RtlNtStatusToDosError  pRtlNtStatusToDosError;
-        HANDLE hFile;
-        BYTE*  buf;
-        DWORD  bufSize;
-        struct { ULONG_PTR Status; ULONG_PTR Information; } iosb;
-        LONG status;
-        FFSW_STREAM_INFO* first;
-        FFSW_CONTEXT* ctx;
-
-        hNtdll = GetModuleHandle(TEXT("NTDLL.DLL"));
-        if (!hNtdll) {
-            SetLastError(ERROR_MOD_NOT_FOUND);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        pNtQueryInformationFile = (PFN_NtQueryInformationFile)
-            GetProcAddress(hNtdll, "NtQueryInformationFile");
-        if (!pNtQueryInformationFile) {
-            SetLastError(ERROR_PROC_NOT_FOUND);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        pRtlNtStatusToDosError = (PFN_RtlNtStatusToDosError)
-            GetProcAddress(hNtdll, "RtlNtStatusToDosError");
-
-        hFile = CreateFileW(lpFileName,
-                            FILE_READ_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            NULL,
-                            OPEN_EXISTING,
-                            FILE_FLAG_BACKUP_SEMANTICS,
-                            NULL);
-        if (hFile == INVALID_HANDLE_VALUE) {
-            return INVALID_HANDLE_VALUE;
-        }
-
-        bufSize = 4096;
-        buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, bufSize);
-        if (!buf) {
-            CloseHandle(hFile);
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        for (;;) {
-            BYTE* newBuf;
-            ZeroMemory(&iosb, sizeof(iosb));
-            status = pNtQueryInformationFile(hFile, &iosb, buf, bufSize,
-                                             FFSW_STREAM_INFO_CLASS);
-            if (status == 0) {
-                break;
-            }
-            if ((ULONG)status == 0x80000005UL || (ULONG)status == 0xC0000023UL) {
-                if (bufSize >= 1024 * 1024) {
-                    HeapFree(GetProcessHeap(), 0, buf);
-                    CloseHandle(hFile);
-                    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-                    return INVALID_HANDLE_VALUE;
-                }
-                bufSize *= 2;
-                newBuf = (BYTE*)HeapReAlloc(GetProcessHeap(), 0, buf, bufSize);
-                if (!newBuf) {
-                    HeapFree(GetProcessHeap(), 0, buf);
-                    CloseHandle(hFile);
-                    SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-                    return INVALID_HANDLE_VALUE;
-                }
-                buf = newBuf;
-                continue;
-            }
-            HeapFree(GetProcessHeap(), 0, buf);
-            CloseHandle(hFile);
-            SetLastError(pRtlNtStatusToDosError ? pRtlNtStatusToDosError(status)
-                                                : ERROR_GEN_FAILURE);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        CloseHandle(hFile);
-
-        if (iosb.Information == 0) {
-            HeapFree(GetProcessHeap(), 0, buf);
-            SetLastError(ERROR_HANDLE_EOF);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        first = (FFSW_STREAM_INFO*)buf;
-        CompatFFSW_FillData(first, (WIN32_FIND_STREAM_DATA*)lpFindStreamData);
-
-        ctx = (FFSW_CONTEXT*)HeapAlloc(GetProcessHeap(), 0, sizeof(FFSW_CONTEXT));
-        if (!ctx) {
-            HeapFree(GetProcessHeap(), 0, buf);
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return INVALID_HANDLE_VALUE;
-        }
-
-        ctx->buffer   = buf;
-        ctx->dataSize = (DWORD)iosb.Information;
-        ctx->current  = (first->NextEntryOffset != 0 &&
-                         first->NextEntryOffset < (DWORD)iosb.Information)
-                        ? buf + first->NextEntryOffset
-                        : NULL;
-
-        while (InterlockedCompareExchange(&g_ffsw_lock, 1, 0) != 0) {
-            SwitchToThread();
-        }
-        ctx->next    = g_ffsw_head;
-        g_ffsw_head  = ctx;
-        InterlockedExchange(&g_ffsw_lock, 0);
-
-        return (HANDLE)ctx;
+    if (fnQuery == NULL) {
+        SetLastError(ERROR_PROC_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
     }
+
+    hFile = CreateFileW(lpFileName,
+                        FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        NULL);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return INVALID_HANDLE_VALUE;
+    }
+
+    bufSize = 4096;
+    buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, bufSize);
+    if (buf == NULL) {
+        CloseHandle(hFile);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    for (;;) {
+        BYTE* newBuf;
+        iosb.Status = 0;
+        iosb.Information = 0;
+        status = fnQuery(hFile, &iosb, buf, bufSize, FFSW_STREAM_INFO_CLASS);
+        if (status == 0) {
+            break;
+        }
+        if ((ULONG)status == 0x80000005UL || (ULONG)status == 0xC0000023UL) {
+            if (bufSize >= 1024 * 1024) {
+                HeapFree(GetProcessHeap(), 0, buf);
+                CloseHandle(hFile);
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return INVALID_HANDLE_VALUE;
+            }
+            bufSize *= 2;
+            newBuf = (BYTE*)HeapReAlloc(GetProcessHeap(), 0, buf, bufSize);
+            if (newBuf == NULL) {
+                HeapFree(GetProcessHeap(), 0, buf);
+                CloseHandle(hFile);
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return INVALID_HANDLE_VALUE;
+            }
+            buf = newBuf;
+            continue;
+        }
+        HeapFree(GetProcessHeap(), 0, buf);
+        CloseHandle(hFile);
+        SetLastError(fnErr != NULL ? fnErr(status) : ERROR_GEN_FAILURE);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    CloseHandle(hFile);
+
+    if (iosb.Information == 0) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        SetLastError(ERROR_HANDLE_EOF);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    first = (FFSW_STREAM_INFO*)buf;
+    CompatFFSW_FillData(first, (WIN32_FIND_STREAM_DATA*)lpFindStreamData);
+
+    ctx = (FFSW_CONTEXT*)HeapAlloc(GetProcessHeap(), 0, sizeof(FFSW_CONTEXT));
+    if (ctx == NULL) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    ctx->buffer   = buf;
+    ctx->dataSize = (DWORD)iosb.Information;
+    ctx->current  = (first->NextEntryOffset != 0 &&
+                     first->NextEntryOffset < (DWORD)iosb.Information)
+                    ? buf + first->NextEntryOffset
+                    : NULL;
+
+    CompatFFSW_Lock();
+    ctx->next   = g_ffsw_head;
+    g_ffsw_head = ctx;
+    CompatFFSW_Unlock();
+
+    return (HANDLE)ctx;
+}
+
+static __inline HANDLE WINAPI
+CompatFindFirstStreamW(
+    LPCWSTR            lpFileName,
+    STREAM_INFO_LEVELS InfoLevel,
+    LPVOID             lpFindStreamData,
+    DWORD              dwFlags)
+{
+    typedef HANDLE (WINAPI *PFN_FindFirstStreamW)(
+        LPCWSTR, STREAM_INFO_LEVELS, LPVOID, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_FindFirstStreamW pFindFirstStreamW = NULL;
+    PFN_FindFirstStreamW fn =
+        __atomic_load_n(&pFindFirstStreamW, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_FindFirstStreamW resolved = hKernel32
+            ? (PFN_FindFirstStreamW)(void (*)(void))GetProcAddress(
+                  hKernel32, "FindFirstStreamW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatFindFirstStreamW_Fallback;
+        }
+
+        __atomic_store_n(&pFindFirstStreamW, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pFindFirstStreamW = NULL;
+    PFN_FindFirstStreamW fn = (PFN_FindFirstStreamW)pFindFirstStreamW;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "FindFirstStreamW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatFindFirstStreamW_Fallback;
+        }
+
+        InterlockedExchangePointer(&pFindFirstStreamW, resolved);
+        fn = (PFN_FindFirstStreamW)resolved;
+    }
+#endif
+
+    return fn(lpFileName, InfoLevel, lpFindStreamData, dwFlags);
 }
 // end FindFirstStreamW
 
 // FindNextStreamW
-
-static BOOL WINAPI
-CompatFindNextStreamW(HANDLE hFindStream,
-                      LPVOID lpFindStreamData)
+static __inline BOOL WINAPI
+CompatFindNextStreamW_Fallback(HANDLE hFindStream, LPVOID lpFindStreamData)
 {
-    typedef BOOL (WINAPI *PFN_FindNextStreamW)(HANDLE, LPVOID);
-
-    static PFN_FindNextStreamW pFindNextStreamW = NULL;
-    static LONG initState_FNSW = 0;
-
-    if (InterlockedCompareExchange(&initState_FNSW, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pFindNextStreamW = (PFN_FindNextStreamW)
-                GetProcAddress(hKernel32, "FindNextStreamW");
-        }
-        InterlockedExchange(&initState_FNSW, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_FNSW, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pFindNextStreamW != NULL) {
-        return pFindNextStreamW(hFindStream, lpFindStreamData);
-    }
+    FFSW_CONTEXT* ctx = NULL;
+    FFSW_CONTEXT* cur;
+    FFSW_STREAM_INFO* entry;
+    BYTE* next;
 
     if (hFindStream == NULL || hFindStream == INVALID_HANDLE_VALUE ||
         lpFindStreamData == NULL) {
@@ -508,63 +645,119 @@ CompatFindNextStreamW(HANDLE hFindStream,
         return FALSE;
     }
 
-    {
-        FFSW_CONTEXT*     ctx = (FFSW_CONTEXT*)hFindStream;
-        FFSW_STREAM_INFO* entry;
-        BYTE*             next;
-
-        if (ctx->current == NULL) {
-            CompatFFSW_Unregister(ctx);
-            SetLastError(ERROR_HANDLE_EOF);
-            return FALSE;
+    CompatFFSW_Lock();
+    cur = g_ffsw_head;
+    while (cur != NULL) {
+        if ((HANDLE)cur == hFindStream) {
+            ctx = cur;
+            break;
         }
+        cur = cur->next;
+    }
+    CompatFFSW_Unlock();
 
-        entry = (FFSW_STREAM_INFO*)ctx->current;
-        CompatFFSW_FillData(entry, (WIN32_FIND_STREAM_DATA*)lpFindStreamData);
+    if (ctx == NULL) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
 
-        if (entry->NextEntryOffset == 0) {
+    if (ctx->current == NULL) {
+        SetLastError(ERROR_HANDLE_EOF);
+        return FALSE;
+    }
+
+    entry = (FFSW_STREAM_INFO*)ctx->current;
+    CompatFFSW_FillData(entry, (WIN32_FIND_STREAM_DATA*)lpFindStreamData);
+
+    if (entry->NextEntryOffset == 0) {
+        ctx->current = NULL;
+    } else {
+        next = ctx->current + entry->NextEntryOffset;
+        if (next <= ctx->current || next >= ctx->buffer + ctx->dataSize) {
             ctx->current = NULL;
         } else {
-            next = ctx->current + entry->NextEntryOffset;
-            if (next <= ctx->current || next >= ctx->buffer + ctx->dataSize) {
-                ctx->current = NULL;
-            } else {
-                ctx->current = next;
-            }
+            ctx->current = next;
+        }
+    }
+
+    return TRUE;
+}
+
+static __inline BOOL WINAPI
+CompatFindNextStreamW(HANDLE hFindStream, LPVOID lpFindStreamData)
+{
+    typedef BOOL (WINAPI *PFN_FindNextStreamW)(HANDLE, LPVOID);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_FindNextStreamW pFindNextStreamW = NULL;
+    PFN_FindNextStreamW fn =
+        __atomic_load_n(&pFindNextStreamW, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_FindNextStreamW resolved = hKernel32
+            ? (PFN_FindNextStreamW)(void (*)(void))GetProcAddress(
+                  hKernel32, "FindNextStreamW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatFindNextStreamW_Fallback;
         }
 
-        return TRUE;
+        __atomic_store_n(&pFindNextStreamW, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
     }
+#else
+    static PVOID volatile pFindNextStreamW = NULL;
+    PFN_FindNextStreamW fn = (PFN_FindNextStreamW)pFindNextStreamW;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "FindNextStreamW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatFindNextStreamW_Fallback;
+        }
+
+        InterlockedExchangePointer(&pFindNextStreamW, resolved);
+        fn = (PFN_FindNextStreamW)resolved;
+    }
+#endif
+
+    return fn(hFindStream, lpFindStreamData);
 }
 // end FindNextStreamW
 
 // FindClose
-static BOOL WINAPI
+static __inline BOOL WINAPI
 CompatFindClose(HANDLE hFindStream)
 {
     FFSW_CONTEXT** pp;
-    FFSW_CONTEXT*  found = NULL;
+    FFSW_CONTEXT* found = NULL;
 
     if (hFindStream == NULL || hFindStream == INVALID_HANDLE_VALUE) {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
 
-    while (InterlockedCompareExchange(&g_ffsw_lock, 1, 0) != 0) {
-        SwitchToThread();
+    if (g_ffsw_head == NULL) {
+        return FindClose(hFindStream);
     }
-    pp = &g_ffsw_head;
-    while (*pp) {
+
+    CompatFFSW_Lock();
+    pp = (FFSW_CONTEXT**)&g_ffsw_head;
+    while (*pp != NULL) {
         if ((HANDLE)(*pp) == hFindStream) {
             found = *pp;
-            *pp   = found->next;
+            *pp = found->next;
             break;
         }
         pp = &(*pp)->next;
     }
-    InterlockedExchange(&g_ffsw_lock, 0);
+    CompatFFSW_Unlock();
 
-    if (found) {
+    if (found != NULL) {
         HeapFree(GetProcessHeap(), 0, found->buffer);
         HeapFree(GetProcessHeap(), 0, found);
         return TRUE;

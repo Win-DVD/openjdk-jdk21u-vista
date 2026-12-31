@@ -362,67 +362,74 @@ CompatInitOnceExecuteOnce(
 // end InitOnceExecuteOnce
 
 // VirtualAllocExNuma
-static LPVOID WINAPI
-CompatVirtualAllocExNuma(HANDLE hProcess,
-                         LPVOID lpAddress,
-                         SIZE_T dwSize,
-                         DWORD  flAllocationType,
-                         DWORD  flProtect,
-                         DWORD  nndPreferred)
+static __inline LPVOID WINAPI
+CompatVirtualAllocExNuma_Fallback(
+    HANDLE hProcess,
+    LPVOID lpAddress,
+    SIZE_T dwSize,
+    DWORD  flAllocationType,
+    DWORD  flProtect,
+    DWORD  nndPreferred)
 {
-    typedef LPVOID (WINAPI *PFN_VirtualAllocExNuma)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD, DWORD);
-
-    static PFN_VirtualAllocExNuma pVirtualAllocExNuma = NULL;
-    static LONG initState_VAEN = 0;
-
-    if (InterlockedCompareExchange(&initState_VAEN, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pVirtualAllocExNuma = (PFN_VirtualAllocExNuma)
-                GetProcAddress(hKernel32, "VirtualAllocExNuma");
-        }
-        InterlockedExchange(&initState_VAEN, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_VAEN, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pVirtualAllocExNuma != NULL) {
-        return pVirtualAllocExNuma(hProcess, lpAddress, dwSize, flAllocationType, flProtect, nndPreferred);
-    }
-
     (void)nndPreferred;
     return VirtualAllocEx(hProcess, lpAddress, dwSize, flAllocationType, flProtect);
+}
+
+static __inline LPVOID WINAPI
+CompatVirtualAllocExNuma(
+    HANDLE hProcess,
+    LPVOID lpAddress,
+    SIZE_T dwSize,
+    DWORD  flAllocationType,
+    DWORD  flProtect,
+    DWORD  nndPreferred)
+{
+    typedef LPVOID (WINAPI *PFN_VirtualAllocExNuma)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_VirtualAllocExNuma pVirtualAllocExNuma = NULL;
+    PFN_VirtualAllocExNuma fn = __atomic_load_n(&pVirtualAllocExNuma, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_VirtualAllocExNuma resolved = hKernel32
+            ? (PFN_VirtualAllocExNuma)(void (*)(void))GetProcAddress(
+                  hKernel32, "VirtualAllocExNuma")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatVirtualAllocExNuma_Fallback;
+        }
+
+        __atomic_store_n(&pVirtualAllocExNuma, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pVirtualAllocExNuma = NULL;
+    PFN_VirtualAllocExNuma fn = (PFN_VirtualAllocExNuma)pVirtualAllocExNuma;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "VirtualAllocExNuma")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatVirtualAllocExNuma_Fallback;
+        }
+
+        InterlockedExchangePointer(&pVirtualAllocExNuma, resolved);
+        fn = (PFN_VirtualAllocExNuma)resolved;
+    }
+#endif
+
+    return fn(hProcess, lpAddress, dwSize, flAllocationType, flProtect, nndPreferred);
 }
 // end VirtualAllocExNuma
 
 // GetActiveProcessorCount
-static DWORD WINAPI
-CompatGetActiveProcessorCount(WORD GroupNumber)
+static __inline DWORD WINAPI
+CompatGetActiveProcessorCount_Fallback(WORD GroupNumber)
 {
-    typedef DWORD (WINAPI *PFN_GetActiveProcessorCount)(WORD);
-
-    static PFN_GetActiveProcessorCount pGetActiveProcessorCount = NULL;
-    static LONG initState_GAPC = 0;
-
-    if (InterlockedCompareExchange(&initState_GAPC, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pGetActiveProcessorCount = (PFN_GetActiveProcessorCount)
-                GetProcAddress(hKernel32, "GetActiveProcessorCount");
-        }
-        InterlockedExchange(&initState_GAPC, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_GAPC, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pGetActiveProcessorCount != NULL) {
-        return pGetActiveProcessorCount(GroupNumber);
-    }
-
     DWORD saved_le = GetLastError();
 
     if (GroupNumber == ALL_PROCESSOR_GROUPS || GroupNumber == 0) {
@@ -435,33 +442,62 @@ CompatGetActiveProcessorCount(WORD GroupNumber)
     SetLastError(ERROR_INVALID_PARAMETER);
     return 0;
 }
+
+static __inline DWORD WINAPI
+CompatGetActiveProcessorCount(WORD GroupNumber)
+{
+    typedef DWORD (WINAPI *PFN_GetActiveProcessorCount)(WORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetActiveProcessorCount pGetActiveProcessorCount = NULL;
+    PFN_GetActiveProcessorCount fn =
+        __atomic_load_n(&pGetActiveProcessorCount, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetActiveProcessorCount resolved = hKernel32
+            ? (PFN_GetActiveProcessorCount)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetActiveProcessorCount")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetActiveProcessorCount_Fallback;
+        }
+
+        __atomic_store_n(&pGetActiveProcessorCount, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetActiveProcessorCount = NULL;
+    PFN_GetActiveProcessorCount fn =
+        (PFN_GetActiveProcessorCount)pGetActiveProcessorCount;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetActiveProcessorCount")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetActiveProcessorCount_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetActiveProcessorCount, resolved);
+        fn = (PFN_GetActiveProcessorCount)resolved;
+    }
+#endif
+
+    return fn(GroupNumber);
+}
 // end GetActiveProcessorCount
 
 // GetProcessGroupAffinity
-static BOOL WINAPI
-CompatGetProcessGroupAffinity(HANDLE hProcess, PUSHORT GroupCount, PUSHORT GroupArray)
+static __inline BOOL WINAPI
+CompatGetProcessGroupAffinity_Fallback(
+    HANDLE hProcess,
+    PUSHORT GroupCount,
+    PUSHORT GroupArray)
 {
-    typedef BOOL (WINAPI *PFN_GetProcessGroupAffinity)(HANDLE, PUSHORT, PUSHORT);
-
-    static PFN_GetProcessGroupAffinity pGetProcessGroupAffinity = NULL;
-    static LONG initState_GPGA = 0;
-
-    if (InterlockedCompareExchange(&initState_GPGA, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pGetProcessGroupAffinity = (PFN_GetProcessGroupAffinity)
-                GetProcAddress(hKernel32, "GetProcessGroupAffinity");
-        }
-        InterlockedExchange(&initState_GPGA, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_GPGA, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pGetProcessGroupAffinity != NULL) {
-        return pGetProcessGroupAffinity(hProcess, GroupCount, GroupArray);
-    }
+    DWORD saved_le;
 
     (void)hProcess;
 
@@ -470,7 +506,7 @@ CompatGetProcessGroupAffinity(HANDLE hProcess, PUSHORT GroupCount, PUSHORT Group
         return FALSE;
     }
 
-    DWORD saved_le = GetLastError();
+    saved_le = GetLastError();
 
     if (GroupArray == NULL || *GroupCount < 1) {
         *GroupCount = 1;
@@ -484,35 +520,108 @@ CompatGetProcessGroupAffinity(HANDLE hProcess, PUSHORT GroupCount, PUSHORT Group
     SetLastError(saved_le);
     return TRUE;
 }
+
+static __inline BOOL WINAPI
+CompatGetProcessGroupAffinity(
+    HANDLE hProcess,
+    PUSHORT GroupCount,
+    PUSHORT GroupArray)
+{
+    typedef BOOL (WINAPI *PFN_GetProcessGroupAffinity)(HANDLE, PUSHORT, PUSHORT);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetProcessGroupAffinity pGetProcessGroupAffinity = NULL;
+    PFN_GetProcessGroupAffinity fn =
+        __atomic_load_n(&pGetProcessGroupAffinity, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetProcessGroupAffinity resolved = hKernel32
+            ? (PFN_GetProcessGroupAffinity)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetProcessGroupAffinity")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetProcessGroupAffinity_Fallback;
+        }
+
+        __atomic_store_n(&pGetProcessGroupAffinity, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetProcessGroupAffinity = NULL;
+    PFN_GetProcessGroupAffinity fn =
+        (PFN_GetProcessGroupAffinity)pGetProcessGroupAffinity;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetProcessGroupAffinity")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetProcessGroupAffinity_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetProcessGroupAffinity, resolved);
+        fn = (PFN_GetProcessGroupAffinity)resolved;
+    }
+#endif
+
+    return fn(hProcess, GroupCount, GroupArray);
+}
 // end GetProcessGroupAffinity
 
 // GetLargePageMinimum
-static SIZE_T WINAPI
+static __inline SIZE_T WINAPI
+CompatGetLargePageMinimum_Fallback(void)
+{
+    return 0;
+}
+
+static __inline SIZE_T WINAPI
 CompatGetLargePageMinimum(void)
 {
     typedef SIZE_T (WINAPI *PFN_GetLargePageMinimum)(void);
-
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
     static PFN_GetLargePageMinimum pGetLargePageMinimum = NULL;
-    static LONG initState_GLPM = 0;
+    PFN_GetLargePageMinimum fn =
+        __atomic_load_n(&pGetLargePageMinimum, __ATOMIC_ACQUIRE);
 
-    if (InterlockedCompareExchange(&initState_GLPM, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pGetLargePageMinimum = (PFN_GetLargePageMinimum)
-                GetProcAddress(hKernel32, "GetLargePageMinimum");
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetLargePageMinimum resolved = hKernel32
+            ? (PFN_GetLargePageMinimum)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetLargePageMinimum_Fallback;
         }
-        InterlockedExchange(&initState_GLPM, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_GLPM, 2, 2) != 2) {
-            SwitchToThread();
+
+        __atomic_store_n(&pGetLargePageMinimum, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetLargePageMinimum = NULL;
+    PFN_GetLargePageMinimum fn =
+        (PFN_GetLargePageMinimum)pGetLargePageMinimum;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetLargePageMinimum_Fallback;
         }
-    }
 
-    if (pGetLargePageMinimum != NULL) {
-        return pGetLargePageMinimum();
+        InterlockedExchangePointer(&pGetLargePageMinimum, resolved);
+        fn = (PFN_GetLargePageMinimum)resolved;
     }
+#endif
 
-    return (SIZE_T)(*(volatile ULONG *)((ULONG_PTR)0x7FFE0000 + 0x244));
+    return fn();
 }
 // end GetLargePageMinimum
 
@@ -540,7 +649,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     UpcallLinker::on_thread_detach();
     break;
   case DLL_PROCESS_DETACH:
-    if (reserved != nullptr) {
+    if (reserved == nullptr) {
       thread_local_value_on_process_detach();
     }
     if (ForceTimeHighResolution) {

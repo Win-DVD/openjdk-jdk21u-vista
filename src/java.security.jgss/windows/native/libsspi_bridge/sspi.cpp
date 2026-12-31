@@ -50,59 +50,92 @@
 #include <sspi.h>
 
 // CompareStringEx
-static int WINAPI
-CompatCompareStringEx(LPCWSTR lpLocaleName,
-  DWORD dwCmpFlags,
-  LPCWCH lpString1,
-  int cchCount1,
-  LPCWCH lpString2,
-  int cchCount2,
-  LPNLSVERSIONINFO lpVersionInformation,
-  LPVOID lpReserved,
-  LPARAM lParam) {
-  typedef int(WINAPI * PFN_CompareStringEx)(LPCWSTR, DWORD, LPCWCH, int, LPCWCH, int, LPNLSVERSIONINFO, LPVOID, LPARAM);
+static __inline int WINAPI
+CompatCompareStringEx_Fallback(
+    LPCWSTR lpLocaleName,
+    DWORD dwCmpFlags,
+    LPCWCH lpString1,
+    int cchCount1,
+    LPCWCH lpString2,
+    int cchCount2,
+    LPNLSVERSIONINFO lpVersionInformation,
+    LPVOID lpReserved,
+    LPARAM lParam)
+{
+    LCID lcid;
 
-  static PFN_CompareStringEx pCompareStringEx = NULL;
-  static LONG initState_CSE = 0;
-
-  if (InterlockedCompareExchange( & initState_CSE, 1, 0) == 0) {
-    HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-    if (hKernel32) {
-      pCompareStringEx = (PFN_CompareStringEx)
-      GetProcAddress(hKernel32, "CompareStringEx");
+    if (lpVersionInformation != NULL || lpReserved != NULL || lParam != 0) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return 0;
     }
-    InterlockedExchange( & initState_CSE, 2);
-  } else {
-    while (InterlockedCompareExchange( & initState_CSE, 2, 2) != 2) {
-      SwitchToThread();
+
+    if (lpLocaleName == NULL) {
+        lcid = LOCALE_USER_DEFAULT;
+    } else if (lstrcmpW(lpLocaleName, LOCALE_NAME_SYSTEM_DEFAULT) == 0) {
+        lcid = LOCALE_SYSTEM_DEFAULT;
+    } else if (lstrcmpW(lpLocaleName, LOCALE_NAME_INVARIANT) == 0) {
+        lcid = LOCALE_INVARIANT;
+    } else {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return 0;
     }
-  }
 
-  if (pCompareStringEx != NULL) {
-    return pCompareStringEx(lpLocaleName, dwCmpFlags,
-      lpString1, cchCount1, lpString2, cchCount2,
-      lpVersionInformation, lpReserved, lParam);
-  }
+    return CompareStringW(lcid, dwCmpFlags, lpString1, cchCount1, lpString2, cchCount2);
+}
 
-  if (lpVersionInformation != NULL || lpReserved != NULL || lParam != 0) {
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return 0;
-  }
+static __inline int WINAPI
+CompatCompareStringEx(
+    LPCWSTR lpLocaleName,
+    DWORD dwCmpFlags,
+    LPCWCH lpString1,
+    int cchCount1,
+    LPCWCH lpString2,
+    int cchCount2,
+    LPNLSVERSIONINFO lpVersionInformation,
+    LPVOID lpReserved,
+    LPARAM lParam)
+{
+    typedef int (WINAPI *PFN_CompareStringEx)(
+        LPCWSTR, DWORD, LPCWCH, int, LPCWCH, int, LPNLSVERSIONINFO, LPVOID, LPARAM);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_CompareStringEx pCompareStringEx = NULL;
+    PFN_CompareStringEx fn = __atomic_load_n(&pCompareStringEx, __ATOMIC_ACQUIRE);
 
-  LCID lcid;
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_CompareStringEx resolved = hKernel32
+            ? (PFN_CompareStringEx)(void (*)(void))GetProcAddress(hKernel32, "CompareStringEx")
+            : NULL;
 
-  if (lpLocaleName == NULL || lstrcmpW(lpLocaleName, LOCALE_NAME_USER_DEFAULT) == 0) {
-    lcid = LOCALE_USER_DEFAULT;
-  } else if (lstrcmpW(lpLocaleName, LOCALE_NAME_SYSTEM_DEFAULT) == 0) {
-    lcid = LOCALE_SYSTEM_DEFAULT;
-  } else if (lstrcmpW(lpLocaleName, LOCALE_NAME_INVARIANT) == 0) {
-    lcid = LOCALE_INVARIANT;
-  } else {
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    return 0;
-  }
+        if (resolved == NULL) {
+            resolved = CompatCompareStringEx_Fallback;
+        }
 
-  return CompareStringW(lcid, dwCmpFlags, lpString1, cchCount1, lpString2, cchCount2);
+        __atomic_store_n(&pCompareStringEx, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pCompareStringEx = NULL;
+    PFN_CompareStringEx fn = (PFN_CompareStringEx)pCompareStringEx;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "CompareStringEx")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatCompareStringEx_Fallback;
+        }
+
+        InterlockedExchangePointer(&pCompareStringEx, resolved);
+        fn = (PFN_CompareStringEx)resolved;
+    }
+#endif
+
+    return fn(lpLocaleName, dwCmpFlags,
+              lpString1, cchCount1, lpString2, cchCount2,
+              lpVersionInformation, lpReserved, lParam);
 }
 // end CompareStringEx
 

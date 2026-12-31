@@ -191,10 +191,7 @@ class ThreadLocalValue {
     if (data == nullptr) {
       data = new T(_initial_value);
       BOOL ok = TlsSetValue(_tls_index, data);
-      if (!ok) {
-        delete data;
-        assert(ok, "TlsSetValue failed with error code: %lu", GetLastError());
-      }
+      guarantee(ok, "TlsSetValue failed with error code: %lu", GetLastError());
       ThreadLocalValueCleanupNode* node = new ThreadLocalValueCleanupNode();
       node->value = data;
       node->value_tls_index = _tls_index;

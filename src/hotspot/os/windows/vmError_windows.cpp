@@ -64,48 +64,113 @@ static __forceinline void CompatCaptureContextX86(PCONTEXT ctx)
 }
 #endif
 
-static VOID WINAPI
-CompatRaiseFailFastException(PEXCEPTION_RECORD pExceptionRecord,
-                            PCONTEXT          pContextRecord,
-                            DWORD             dwFlags)
+static __inline VOID WINAPI
+CompatRtlCaptureContext_Stub(PCONTEXT ctx)
 {
-    typedef VOID (WINAPI *PFN_RaiseFailFastException)(PEXCEPTION_RECORD, PCONTEXT, DWORD);
-    typedef LONG (NTAPI *PFN_NtRaiseException)(PEXCEPTION_RECORD, PCONTEXT, BOOLEAN);
+    (void)ctx;
+}
+
+static __inline VOID WINAPI
+CompatResolveRtlCaptureContext(PCONTEXT ctx)
+{
     typedef VOID (WINAPI *PFN_RtlCaptureContext)(PCONTEXT);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_RtlCaptureContext pRtlCaptureContext = NULL;
+    PFN_RtlCaptureContext fn = __atomic_load_n(&pRtlCaptureContext, __ATOMIC_ACQUIRE);
 
-    static PFN_RaiseFailFastException pRaiseFailFastException = NULL;
-    static PFN_NtRaiseException       pNtRaiseException       = NULL;
-    static PFN_RtlCaptureContext      pRtlCaptureContext      = NULL;
-    static LONG initState_RFFE = 0;
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_RtlCaptureContext resolved = hKernel32
+            ? (PFN_RtlCaptureContext)(void (*)(void))GetProcAddress(hKernel32, "RtlCaptureContext")
+            : NULL;
 
-    if (InterlockedCompareExchange(&initState_RFFE, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pRaiseFailFastException = (PFN_RaiseFailFastException)
-                GetProcAddress(hKernel32, "RaiseFailFastException");
-            pRtlCaptureContext = (PFN_RtlCaptureContext)
-                GetProcAddress(hKernel32, "RtlCaptureContext");
+        if (resolved == NULL) {
+            resolved = CompatRtlCaptureContext_Stub;
         }
-        {
-            HMODULE hNtdll = GetModuleHandle(TEXT("NTDLL.DLL"));
-            if (hNtdll) {
-                pNtRaiseException = (PFN_NtRaiseException)
-                    GetProcAddress(hNtdll, "NtRaiseException");
-            }
-        }
-        InterlockedExchange(&initState_RFFE, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_RFFE, 2, 2) != 2) {
-            SwitchToThread();
-        }
+
+        __atomic_store_n(&pRtlCaptureContext, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
     }
+#else
+    static PVOID volatile pRtlCaptureContext = NULL;
+    PFN_RtlCaptureContext fn = (PFN_RtlCaptureContext)pRtlCaptureContext;
 
-    if (pRaiseFailFastException != NULL) {
-        pRaiseFailFastException(pExceptionRecord, pContextRecord, dwFlags);
-        TerminateProcess(GetCurrentProcess(), STATUS_FAIL_FAST_EXCEPTION);
-        return;
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "RtlCaptureContext")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatRtlCaptureContext_Stub;
+        }
+
+        InterlockedExchangePointer(&pRtlCaptureContext, resolved);
+        fn = (PFN_RtlCaptureContext)resolved;
     }
+#endif
 
+    fn(ctx);
+}
+
+static __inline LONG NTAPI
+CompatNtRaiseException_Stub(PEXCEPTION_RECORD er, PCONTEXT ctx, BOOLEAN firstChance)
+{
+    (void)er;
+    (void)ctx;
+    (void)firstChance;
+    return (LONG)0xC0000002L;
+}
+
+static __inline LONG NTAPI
+CompatResolveNtRaiseException(PEXCEPTION_RECORD er, PCONTEXT ctx, BOOLEAN firstChance)
+{
+    typedef LONG (NTAPI *PFN_NtRaiseException)(PEXCEPTION_RECORD, PCONTEXT, BOOLEAN);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_NtRaiseException pNtRaiseException = NULL;
+    PFN_NtRaiseException fn = __atomic_load_n(&pNtRaiseException, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PFN_NtRaiseException resolved = hNtdll
+            ? (PFN_NtRaiseException)(void (*)(void))GetProcAddress(hNtdll, "NtRaiseException")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatNtRaiseException_Stub;
+        }
+
+        __atomic_store_n(&pNtRaiseException, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pNtRaiseException = NULL;
+    PFN_NtRaiseException fn = (PFN_NtRaiseException)pNtRaiseException;
+
+    if (fn == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PVOID resolved = hNtdll
+            ? (PVOID)GetProcAddress(hNtdll, "NtRaiseException")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatNtRaiseException_Stub;
+        }
+
+        InterlockedExchangePointer(&pNtRaiseException, resolved);
+        fn = (PFN_NtRaiseException)resolved;
+    }
+#endif
+
+    return fn(er, ctx, firstChance);
+}
+
+static __inline VOID WINAPI
+CompatRaiseFailFastException_Fallback(
+    PEXCEPTION_RECORD pExceptionRecord,
+    PCONTEXT          pContextRecord,
+    DWORD             dwFlags)
+{
     EXCEPTION_RECORD localEr;
     CONTEXT          localCtx;
     PEXCEPTION_RECORD er  = pExceptionRecord ? pExceptionRecord : &localEr;
@@ -127,24 +192,20 @@ CompatRaiseFailFastException(PEXCEPTION_RECORD pExceptionRecord,
 
     if (pContextRecord == NULL) {
         ZeroMemory(&localCtx, sizeof(localCtx));
-        if (pRtlCaptureContext != NULL) {
-            pRtlCaptureContext(&localCtx);
-#if defined(_M_X64)
-            if (er->ExceptionAddress != NULL) localCtx.Rip = (DWORD64)(ULONG_PTR)er->ExceptionAddress;
-#elif defined(_M_IX86)
-            if (er->ExceptionAddress != NULL) localCtx.Eip = (DWORD)(ULONG_PTR)er->ExceptionAddress;
-#endif
+        CompatResolveRtlCaptureContext(&localCtx);
 #if defined(_M_IX86) && defined(_MSC_VER)
-        } else {
+        if (localCtx.ContextFlags == 0) {
             CompatCaptureContextX86(&localCtx);
-            if (er->ExceptionAddress != NULL) localCtx.Eip = (DWORD)(ULONG_PTR)er->ExceptionAddress;
-#endif
         }
+#endif
+#if defined(_M_X64)
+        if (er->ExceptionAddress != NULL) localCtx.Rip = (DWORD64)(ULONG_PTR)er->ExceptionAddress;
+#elif defined(_M_IX86)
+        if (er->ExceptionAddress != NULL) localCtx.Eip = (DWORD)(ULONG_PTR)er->ExceptionAddress;
+#endif
     }
 
-    if (pNtRaiseException != NULL && ctx != NULL) {
-        pNtRaiseException(er, ctx, FALSE);
-    } else {
+    if (CompatResolveNtRaiseException(er, ctx, FALSE) == (LONG)0xC0000002L) {
         __try {
             RaiseException(er->ExceptionCode,
                            EXCEPTION_NONCONTINUABLE,
@@ -155,6 +216,58 @@ CompatRaiseFailFastException(PEXCEPTION_RECORD pExceptionRecord,
     }
 
     TerminateProcess(GetCurrentProcess(), (UINT)er->ExceptionCode);
+}
+
+static __inline VOID WINAPI
+CompatRaiseFailFastException(
+    PEXCEPTION_RECORD pExceptionRecord,
+    PCONTEXT          pContextRecord,
+    DWORD             dwFlags)
+{
+    typedef VOID (WINAPI *PFN_RaiseFailFastException)(PEXCEPTION_RECORD, PCONTEXT, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_RaiseFailFastException pRaiseFailFastException = NULL;
+    PFN_RaiseFailFastException fn =
+        __atomic_load_n(&pRaiseFailFastException, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_RaiseFailFastException resolved = hKernel32
+            ? (PFN_RaiseFailFastException)(void (*)(void))GetProcAddress(
+                  hKernel32, "RaiseFailFastException")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatRaiseFailFastException_Fallback;
+        }
+
+        __atomic_store_n(&pRaiseFailFastException, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pRaiseFailFastException = NULL;
+    PFN_RaiseFailFastException fn =
+        (PFN_RaiseFailFastException)pRaiseFailFastException;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "RaiseFailFastException")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatRaiseFailFastException_Fallback;
+        }
+
+        InterlockedExchangePointer(&pRaiseFailFastException, resolved);
+        fn = (PFN_RaiseFailFastException)resolved;
+    }
+#endif
+
+    fn(pExceptionRecord, pContextRecord, dwFlags);
+    TerminateProcess(GetCurrentProcess(),
+                     pExceptionRecord ? (UINT)pExceptionRecord->ExceptionCode
+                                      : (UINT)STATUS_FAIL_FAST_EXCEPTION);
 }
 // end RaiseFailFastException
 

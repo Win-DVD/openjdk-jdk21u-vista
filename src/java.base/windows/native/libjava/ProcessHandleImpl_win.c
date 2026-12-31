@@ -42,34 +42,74 @@ static BOOL
 CompatDevicePathToWin32Path(LPCWSTR devicePath, LPWSTR outPath, DWORD outCch)
 {
     WCHAR drives[512];
-    DWORD n = GetLogicalDriveStringsW((DWORD)(sizeof(drives) / sizeof(drives[0]) - 1), drives);
+    DWORD n;
+
+    if (devicePath == NULL || outPath == NULL || outCch == 0) {
+        return FALSE;
+    }
+
+    if (_wcsnicmp(devicePath, L"\\Device\\Mup\\", 12) == 0) {
+        const WCHAR* tail = devicePath + 12;
+        size_t tailLen = wcslen(tail);
+        if (2 + tailLen + 1 > (size_t)outCch) {
+            return FALSE;
+        }
+        outPath[0] = L'\\';
+        outPath[1] = L'\\';
+        memcpy(outPath + 2, tail, (tailLen + 1) * sizeof(WCHAR));
+        return TRUE;
+    }
+
+    if (_wcsnicmp(devicePath, L"\\Device\\LanmanRedirector\\", 25) == 0) {
+        const WCHAR* tail = devicePath + 25;
+        size_t tailLen;
+        if (tail[0] == L';') {
+            const WCHAR* slash = wcschr(tail, L'\\');
+            if (slash != NULL) {
+                tail = slash + 1;
+            }
+        }
+        tailLen = wcslen(tail);
+        if (2 + tailLen + 1 > (size_t)outCch) {
+            return FALSE;
+        }
+        outPath[0] = L'\\';
+        outPath[1] = L'\\';
+        memcpy(outPath + 2, tail, (tailLen + 1) * sizeof(WCHAR));
+        return TRUE;
+    }
+
+    n = GetLogicalDriveStringsW((DWORD)(sizeof(drives) / sizeof(drives[0]) - 1), drives);
     if (n == 0 || n >= (DWORD)(sizeof(drives) / sizeof(drives[0]))) {
         return FALSE;
     }
 
     for (WCHAR* p = drives; *p; p += wcslen(p) + 1) {
-        if (p[0] == 0 || p[1] != L':' ) {
+        WCHAR drive[3];
+        WCHAR dev[512];
+        DWORD dn;
+        size_t devlen;
+
+        if (p[0] == 0 || p[1] != L':') {
             continue;
         }
 
-        WCHAR drive[3];
         drive[0] = p[0];
         drive[1] = L':';
         drive[2] = 0;
 
-        WCHAR dev[512];
-        DWORD dn = QueryDosDeviceW(drive, dev, (DWORD)(sizeof(dev) / sizeof(dev[0])));
+        dn = QueryDosDeviceW(drive, dev, (DWORD)(sizeof(dev) / sizeof(dev[0])));
         if (dn == 0) {
             continue;
         }
 
-        size_t devlen = wcslen(dev);
+        devlen = wcslen(dev);
         if (_wcsnicmp(devicePath, dev, devlen) == 0 &&
             (devicePath[devlen] == L'\\' || devicePath[devlen] == 0)) {
 
             size_t restlen = wcslen(devicePath + devlen);
             size_t need = 2 + restlen + 1;
-            if (need > outCch) {
+            if (need > (size_t)outCch) {
                 return FALSE;
             }
 
@@ -86,25 +126,30 @@ CompatDevicePathToWin32Path(LPCWSTR devicePath, LPWSTR outPath, DWORD outCch)
 static BOOL
 CompatWin32PathToDevicePath(LPCWSTR win32Path, LPWSTR outPath, DWORD outCch)
 {
+    WCHAR drive[3];
+    WCHAR dev[512];
+    DWORD dn;
+    size_t devlen;
+    size_t restlen;
+    size_t need;
+
     if (win32Path == NULL || win32Path[0] == 0 || win32Path[1] != L':') {
         return FALSE;
     }
 
-    WCHAR drive[3];
     drive[0] = win32Path[0];
     drive[1] = L':';
     drive[2] = 0;
 
-    WCHAR dev[512];
-    DWORD dn = QueryDosDeviceW(drive, dev, (DWORD)(sizeof(dev) / sizeof(dev[0])));
+    dn = QueryDosDeviceW(drive, dev, (DWORD)(sizeof(dev) / sizeof(dev[0])));
     if (dn == 0) {
         return FALSE;
     }
 
-    size_t devlen = wcslen(dev);
-    size_t restlen = wcslen(win32Path + 2);
-    size_t need = devlen + restlen + 1;
-    if (need > outCch) {
+    devlen = wcslen(dev);
+    restlen = wcslen(win32Path + 2);
+    need = devlen + restlen + 1;
+    if (need > (size_t)outCch) {
         return FALSE;
     }
 
@@ -114,39 +159,30 @@ CompatWin32PathToDevicePath(LPCWSTR win32Path, LPWSTR outPath, DWORD outCch)
 }
 
 // QueryFullProcessImageNameW
-static BOOL WINAPI
-CompatQueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, LPWSTR lpExeName, PDWORD lpdwSize)
+static __inline BOOL WINAPI
+CompatQueryFullProcessImageNameW_Fallback(
+    HANDLE hProcess,
+    DWORD dwFlags,
+    LPWSTR lpExeName,
+    PDWORD lpdwSize)
 {
-    typedef BOOL (WINAPI *PFN_QueryFullProcessImageNameW)(HANDLE, DWORD, LPWSTR, PDWORD);
     typedef BOOL (WINAPI *PFN_EnumProcessModules)(HANDLE, HMODULE*, DWORD, LPDWORD);
     typedef DWORD (WINAPI *PFN_GetModuleFileNameExW)(HANDLE, HMODULE, LPWSTR, DWORD);
     typedef DWORD (WINAPI *PFN_GetProcessImageFileNameW)(HANDLE, LPWSTR, DWORD);
-
-    static PFN_QueryFullProcessImageNameW pQueryFullProcessImageNameW = NULL;
-    static LONG initState_QFPIN = 0;
 
     static HMODULE hPsapi = NULL;
     static PFN_EnumProcessModules pEnumProcessModules = NULL;
     static PFN_GetModuleFileNameExW pGetModuleFileNameExW = NULL;
     static PFN_GetProcessImageFileNameW pGetProcessImageFileNameW = NULL;
-    static LONG initState_PSAPI = 0;
+    static volatile LONG psapi_init_state = 0;
 
-    if (InterlockedCompareExchange(&initState_QFPIN, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pQueryFullProcessImageNameW = (PFN_QueryFullProcessImageNameW)
-                GetProcAddress(hKernel32, "QueryFullProcessImageNameW");
-        }
-        InterlockedExchange(&initState_QFPIN, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_QFPIN, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pQueryFullProcessImageNameW != NULL) {
-        return pQueryFullProcessImageNameW(hProcess, dwFlags, lpExeName, lpdwSize);
-    }
+    DWORD saved_le;
+    DWORD want;
+    WCHAR* buf;
+    WCHAR* tmp;
+    WCHAR* tmp2;
+    BOOL ok = FALSE;
+    size_t len;
 
     if (lpdwSize == NULL || lpExeName == NULL) {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -158,44 +194,52 @@ CompatQueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, LPWSTR lpExeNam
         return FALSE;
     }
 
-    DWORD saved_le = GetLastError();
+    saved_le = GetLastError();
 
-    if (InterlockedCompareExchange(&initState_PSAPI, 1, 0) == 0) {
-        hPsapi = GetModuleHandle(TEXT("PSAPI.DLL"));
-        if (hPsapi == NULL) {
-            hPsapi = LoadLibrary(TEXT("PSAPI.DLL"));
-        }
-        if (hPsapi) {
-            pEnumProcessModules = (PFN_EnumProcessModules)
-                GetProcAddress(hPsapi, "EnumProcessModules");
-            pGetModuleFileNameExW = (PFN_GetModuleFileNameExW)
-                GetProcAddress(hPsapi, "GetModuleFileNameExW");
-            pGetProcessImageFileNameW = (PFN_GetProcessImageFileNameW)
-                GetProcAddress(hPsapi, "GetProcessImageFileNameW");
-        }
-        InterlockedExchange(&initState_PSAPI, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_PSAPI, 2, 2) != 2) {
-            SwitchToThread();
+    if (psapi_init_state != 2) {
+        if (InterlockedCompareExchange(&psapi_init_state, 1, 0) == 0) {
+            hPsapi = GetModuleHandleW(L"psapi.dll");
+            if (hPsapi == NULL) {
+                hPsapi = LoadLibraryW(L"psapi.dll");
+            }
+            if (hPsapi != NULL) {
+                pEnumProcessModules = (PFN_EnumProcessModules)
+                    GetProcAddress(hPsapi, "EnumProcessModules");
+                pGetModuleFileNameExW = (PFN_GetModuleFileNameExW)
+                    GetProcAddress(hPsapi, "GetModuleFileNameExW");
+                pGetProcessImageFileNameW = (PFN_GetProcessImageFileNameW)
+                    GetProcAddress(hPsapi, "GetProcessImageFileNameW");
+            }
+            InterlockedExchange(&psapi_init_state, 2);
+        } else {
+            unsigned int spins = 0;
+            while (psapi_init_state != 2) {
+                if (spins < 32) {
+                    spins++;
+                    YieldProcessor();
+                } else if (!SwitchToThread()) {
+                    Sleep(1);
+                }
+            }
         }
     }
 
-    DWORD want = *lpdwSize;
-
+    want = *lpdwSize;
     if (want == 0) {
         *lpdwSize = 1;
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
 
-    WCHAR* tmp = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, 32768 * sizeof(WCHAR));
-    if (tmp == NULL) {
+    buf = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, 65536 * sizeof(WCHAR));
+    if (buf == NULL) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    tmp = buf;
+    tmp2 = buf + 32768;
     tmp[0] = 0;
-
-    BOOL ok = FALSE;
+    tmp2[0] = 0;
 
     if ((dwFlags & PROCESS_NAME_NATIVE) != 0) {
         if (pGetProcessImageFileNameW != NULL) {
@@ -206,21 +250,18 @@ CompatQueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, LPWSTR lpExeNam
         }
 
         if (!ok) {
-            WCHAR w32[32768];
-            w32[0] = 0;
-
             if (hProcess == GetCurrentProcess()) {
-                DWORD n = GetModuleFileNameW(NULL, w32, 32768);
+                DWORD n = GetModuleFileNameW(NULL, tmp2, 32768);
                 if (n != 0 && n < 32768) {
-                    ok = CompatWin32PathToDevicePath(w32, tmp, 32768);
+                    ok = CompatWin32PathToDevicePath(tmp2, tmp, 32768);
                 }
-            } else if (pEnumProcessModules && pGetModuleFileNameExW) {
+            } else if (pEnumProcessModules != NULL && pGetModuleFileNameExW != NULL) {
                 HMODULE hm = NULL;
                 DWORD cbNeeded = 0;
                 if (pEnumProcessModules(hProcess, &hm, sizeof(hm), &cbNeeded) && hm != NULL) {
-                    DWORD n = pGetModuleFileNameExW(hProcess, hm, w32, 32768);
+                    DWORD n = pGetModuleFileNameExW(hProcess, hm, tmp2, 32768);
                     if (n != 0 && n < 32768) {
-                        ok = CompatWin32PathToDevicePath(w32, tmp, 32768);
+                        ok = CompatWin32PathToDevicePath(tmp2, tmp, 32768);
                     }
                 }
             }
@@ -231,7 +272,7 @@ CompatQueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, LPWSTR lpExeNam
             if (n != 0 && n < 32768) {
                 ok = TRUE;
             }
-        } else if (pEnumProcessModules && pGetModuleFileNameExW) {
+        } else if (pEnumProcessModules != NULL && pGetModuleFileNameExW != NULL) {
             HMODULE hm = NULL;
             DWORD cbNeeded = 0;
             if (pEnumProcessModules(hProcess, &hm, sizeof(hm), &cbNeeded) && hm != NULL) {
@@ -243,28 +284,27 @@ CompatQueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, LPWSTR lpExeNam
         }
 
         if (!ok && pGetProcessImageFileNameW != NULL) {
-            WCHAR dev[32768];
-            DWORD n = pGetProcessImageFileNameW(hProcess, dev, 32768);
+            DWORD n = pGetProcessImageFileNameW(hProcess, tmp2, 32768);
             if (n != 0 && n < 32768) {
-                ok = CompatDevicePathToWin32Path(dev, tmp, 32768);
+                ok = CompatDevicePathToWin32Path(tmp2, tmp, 32768);
             }
         }
     }
 
     if (!ok || tmp[0] == 0) {
         DWORD le = GetLastError();
-        HeapFree(GetProcessHeap(), 0, tmp);
+        HeapFree(GetProcessHeap(), 0, buf);
         if (le == 0) {
             SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
         }
         return FALSE;
     }
 
-    size_t len = wcslen(tmp);
+    len = wcslen(tmp);
 
     if (want <= (DWORD)len) {
         *lpdwSize = (DWORD)(len + 1);
-        HeapFree(GetProcessHeap(), 0, tmp);
+        HeapFree(GetProcessHeap(), 0, buf);
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -272,11 +312,84 @@ CompatQueryFullProcessImageNameW(HANDLE hProcess, DWORD dwFlags, LPWSTR lpExeNam
     memcpy(lpExeName, tmp, (len + 1) * sizeof(WCHAR));
     *lpdwSize = (DWORD)len;
 
-    HeapFree(GetProcessHeap(), 0, tmp);
+    HeapFree(GetProcessHeap(), 0, buf);
     SetLastError(saved_le);
     return TRUE;
 }
+
+static __inline BOOL WINAPI
+CompatQueryFullProcessImageNameW(
+    HANDLE hProcess,
+    DWORD dwFlags,
+    LPWSTR lpExeName,
+    PDWORD lpdwSize)
+{
+    typedef BOOL (WINAPI *PFN_QueryFullProcessImageNameW)(HANDLE, DWORD, LPWSTR, PDWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_QueryFullProcessImageNameW pQueryFullProcessImageNameW = NULL;
+    PFN_QueryFullProcessImageNameW fn =
+        __atomic_load_n(&pQueryFullProcessImageNameW, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_QueryFullProcessImageNameW resolved = hKernel32
+            ? (PFN_QueryFullProcessImageNameW)(void (*)(void))GetProcAddress(
+                  hKernel32, "QueryFullProcessImageNameW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatQueryFullProcessImageNameW_Fallback;
+        }
+
+        __atomic_store_n(&pQueryFullProcessImageNameW, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pQueryFullProcessImageNameW = NULL;
+    PFN_QueryFullProcessImageNameW fn =
+        (PFN_QueryFullProcessImageNameW)pQueryFullProcessImageNameW;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "QueryFullProcessImageNameW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatQueryFullProcessImageNameW_Fallback;
+        }
+
+        InterlockedExchangePointer(&pQueryFullProcessImageNameW, resolved);
+        fn = (PFN_QueryFullProcessImageNameW)resolved;
+    }
+#endif
+
+    return fn(hProcess, dwFlags, lpExeName, lpdwSize);
+}
 // end QueryFullProcessImageNameW
+
+// OpenProcess
+static __inline HANDLE WINAPI
+CompatOpenProcess(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId)
+{
+    HANDLE h = OpenProcess(dwDesiredAccess, bInheritHandle, dwProcessId);
+    if (h == NULL && (dwDesiredAccess & PROCESS_QUERY_LIMITED_INFORMATION) != 0) {
+        DWORD err = GetLastError();
+        if (err == ERROR_INVALID_PARAMETER || err == ERROR_ACCESS_DENIED) {
+            DWORD fallbackAccess = (dwDesiredAccess & ~PROCESS_QUERY_LIMITED_INFORMATION) |
+                                   PROCESS_QUERY_INFORMATION;
+            HANDLE h2 = OpenProcess(fallbackAccess, bInheritHandle, dwProcessId);
+            if (h2 != NULL) {
+                return h2;
+            }
+            if (err != ERROR_INVALID_PARAMETER) {
+                SetLastError(err);
+            }
+        }
+    }
+    return h;
+}
+// end OpenProcess
 
 static void getStatInfo(JNIEnv *env, HANDLE handle, jobject jinfo);
 static void getCmdlineInfo(JNIEnv *env, HANDLE handle, jobject jinfo);
@@ -348,8 +461,8 @@ Java_java_lang_ProcessHandleImpl_waitForProcessExit0(JNIEnv* env,
                                                      jboolean reapStatus) {
     DWORD pid = (DWORD)jpid;
     DWORD exitValue = -1;
-    HANDLE handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                                FALSE, pid);
+    HANDLE handle = CompatOpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                      FALSE, pid);
     if (handle == NULL) {
         return exitValue;          // No process with that pid is alive
     }
@@ -605,8 +718,8 @@ Java_java_lang_ProcessHandleImpl_destroy0(JNIEnv *env,
                                           jboolean force) {
     DWORD pid = (DWORD)jpid;
     jboolean ret = JNI_FALSE;
-    HANDLE handle = OpenProcess(PROCESS_TERMINATE | THREAD_QUERY_INFORMATION
-                                | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE handle = CompatOpenProcess(PROCESS_TERMINATE | THREAD_QUERY_INFORMATION
+                                      | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (handle != NULL) {
         jlong start = getStartTime(handle);
         if (start == startTime || startTime == 0) {
@@ -633,8 +746,8 @@ Java_java_lang_ProcessHandleImpl_isAlive0(JNIEnv *env, jclass clazz, jlong jpid)
 
     jlong ret = -1;
     HANDLE handle =
-        OpenProcess(THREAD_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                    FALSE, pid);
+        CompatOpenProcess(THREAD_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                          FALSE, pid);
     if (handle != NULL) {
         DWORD dwExitStatus;
 
@@ -662,8 +775,8 @@ Java_java_lang_ProcessHandleImpl_00024Info_info0(JNIEnv *env,
                                                  jlong jpid) {
     DWORD pid = (DWORD)jpid;
     HANDLE handle =
-        OpenProcess(THREAD_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                    FALSE, pid);
+        CompatOpenProcess(THREAD_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                          FALSE, pid);
     if (handle == NULL) {
         return;
     }

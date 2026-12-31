@@ -33,32 +33,56 @@
 #include "unittest.hpp"
 
 // GetLargePageMinimum
-static SIZE_T WINAPI
+static __inline SIZE_T WINAPI
+CompatGetLargePageMinimum_Fallback(void)
+{
+    return 0;
+}
+
+static __inline SIZE_T WINAPI
 CompatGetLargePageMinimum(void)
 {
     typedef SIZE_T (WINAPI *PFN_GetLargePageMinimum)(void);
-
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
     static PFN_GetLargePageMinimum pGetLargePageMinimum = NULL;
-    static LONG initState_GLPM = 0;
+    PFN_GetLargePageMinimum fn =
+        __atomic_load_n(&pGetLargePageMinimum, __ATOMIC_ACQUIRE);
 
-    if (InterlockedCompareExchange(&initState_GLPM, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pGetLargePageMinimum = (PFN_GetLargePageMinimum)
-                GetProcAddress(hKernel32, "GetLargePageMinimum");
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetLargePageMinimum resolved = hKernel32
+            ? (PFN_GetLargePageMinimum)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetLargePageMinimum_Fallback;
         }
-        InterlockedExchange(&initState_GLPM, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_GLPM, 2, 2) != 2) {
-            SwitchToThread();
+
+        __atomic_store_n(&pGetLargePageMinimum, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetLargePageMinimum = NULL;
+    PFN_GetLargePageMinimum fn =
+        (PFN_GetLargePageMinimum)pGetLargePageMinimum;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetLargePageMinimum_Fallback;
         }
-    }
 
-    if (pGetLargePageMinimum != NULL) {
-        return pGetLargePageMinimum();
+        InterlockedExchangePointer(&pGetLargePageMinimum, resolved);
+        fn = (PFN_GetLargePageMinimum)resolved;
     }
+#endif
 
-    return (SIZE_T)(*(volatile ULONG *)((ULONG_PTR)0x7FFE0000 + 0x244));
+    return fn();
 }
 // end GetLargePageMinimum
 

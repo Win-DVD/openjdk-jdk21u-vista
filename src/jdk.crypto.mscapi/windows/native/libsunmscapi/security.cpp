@@ -82,7 +82,6 @@ char* trace = getenv("CAPI_TRACE");
 
 struct NcryptApi {
     HMODULE hmod = NULL;
-    bool initialized = false;
     bool available = false;
     SECURITY_STATUS (WINAPI *decrypt)(NCRYPT_KEY_HANDLE, PBYTE, DWORD, VOID*,
             PBYTE, DWORD, DWORD*, ULONG) = NULL;
@@ -107,39 +106,59 @@ struct NcryptApi {
 };
 
 static NcryptApi ncrypt_api;
+static volatile LONG ncrypt_init_state = 0;
 
 static void initNcryptApi() {
-    if (ncrypt_api.initialized) {
+    if (ncrypt_init_state == 2) {
         return;
     }
-    ncrypt_api.initialized = true;
-    ncrypt_api.hmod = ::LoadLibraryW(L"ncrypt.dll");
-    if (ncrypt_api.hmod == NULL) {
-        return;
-    }
+
+    if (InterlockedCompareExchange(&ncrypt_init_state, 1, 0) == 0) {
+        ncrypt_api.hmod = ::LoadLibraryW(L"ncrypt.dll");
+        if (ncrypt_api.hmod != NULL) {
+            bool ok = true;
 
 #define LOAD_NCRYPT_SYM(field, symbol) \
-    ncrypt_api.field = reinterpret_cast<decltype(ncrypt_api.field)>( \
-            ::GetProcAddress(ncrypt_api.hmod, symbol)); \
-    if (ncrypt_api.field == NULL) { \
-        return; \
-    }
+            ncrypt_api.field = reinterpret_cast<decltype(ncrypt_api.field)>( \
+                    ::GetProcAddress(ncrypt_api.hmod, symbol)); \
+            if (ncrypt_api.field == NULL) { \
+                ok = false; \
+            }
 
-    LOAD_NCRYPT_SYM(decrypt, "NCryptDecrypt");
-    LOAD_NCRYPT_SYM(deleteKey, "NCryptDeleteKey");
-    LOAD_NCRYPT_SYM(encrypt, "NCryptEncrypt");
-    LOAD_NCRYPT_SYM(exportKey, "NCryptExportKey");
-    LOAD_NCRYPT_SYM(freeObject, "NCryptFreeObject");
-    LOAD_NCRYPT_SYM(getProperty, "NCryptGetProperty");
-    LOAD_NCRYPT_SYM(verifySignature, "NCryptVerifySignature");
-    LOAD_NCRYPT_SYM(signHash, "NCryptSignHash");
-    LOAD_NCRYPT_SYM(translateHandle, "NCryptTranslateHandle");
-    LOAD_NCRYPT_SYM(importKey, "NCryptImportKey");
-    LOAD_NCRYPT_SYM(openStorageProvider, "NCryptOpenStorageProvider");
+            LOAD_NCRYPT_SYM(decrypt, "NCryptDecrypt");
+            LOAD_NCRYPT_SYM(deleteKey, "NCryptDeleteKey");
+            LOAD_NCRYPT_SYM(encrypt, "NCryptEncrypt");
+            LOAD_NCRYPT_SYM(exportKey, "NCryptExportKey");
+            LOAD_NCRYPT_SYM(freeObject, "NCryptFreeObject");
+            LOAD_NCRYPT_SYM(getProperty, "NCryptGetProperty");
+            LOAD_NCRYPT_SYM(verifySignature, "NCryptVerifySignature");
+            LOAD_NCRYPT_SYM(signHash, "NCryptSignHash");
+            LOAD_NCRYPT_SYM(translateHandle, "NCryptTranslateHandle");
+            LOAD_NCRYPT_SYM(importKey, "NCryptImportKey");
+            LOAD_NCRYPT_SYM(openStorageProvider, "NCryptOpenStorageProvider");
 
 #undef LOAD_NCRYPT_SYM
 
-    ncrypt_api.available = true;
+            if (ok) {
+                ncrypt_api.available = true;
+            } else {
+                ::FreeLibrary(ncrypt_api.hmod);
+                ncrypt_api.hmod = NULL;
+            }
+        }
+        InterlockedExchange(&ncrypt_init_state, 2);
+        return;
+    }
+
+    unsigned int spins = 0;
+    while (ncrypt_init_state != 2) {
+        if (spins < 32) {
+            spins++;
+            YieldProcessor();
+        } else if (!SwitchToThread()) {
+            Sleep(1);
+        }
+    }
 }
 
 static bool isNcryptAvailable() {
