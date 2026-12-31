@@ -113,6 +113,28 @@ static PFNGETTHEMETRANSITIONDURATION GetThemeTransitionDurationFunc = NULL;
 
 constexpr unsigned int defaultDPI = 96;
 
+// GetThemeTransitionDuration
+static HRESULT WINAPI
+CompatGetThemeTransitionDuration_Fallback(
+    HTHEME hTheme,
+    int iPartId,
+    int iStateIdFrom,
+    int iStateIdTo,
+    int iPropId,
+    DWORD *pdwDuration)
+{
+    (void)hTheme;
+    (void)iPartId;
+    (void)iStateIdFrom;
+    (void)iStateIdTo;
+    (void)iPropId;
+    if (pdwDuration != NULL) {
+        *pdwDuration = 0;
+    }
+    return E_NOTIMPL;
+}
+// end GetThemeTransitionDuration
+
 
 static BOOL InitThemes() {
     static HMODULE hModThemes = NULL;
@@ -157,6 +179,9 @@ static BOOL InitThemes() {
         GetThemeTransitionDurationFunc =
             (PFNGETTHEMETRANSITIONDURATION)GetProcAddress(hModThemes,
                                         "GetThemeTransitionDuration");
+        if (GetThemeTransitionDurationFunc == NULL) {
+            GetThemeTransitionDurationFunc = CompatGetThemeTransitionDuration_Fallback;
+        }
 
         if((OpenThemeDataForDpiFunc || OpenThemeDataFunc)
            && DrawThemeBackgroundFunc
