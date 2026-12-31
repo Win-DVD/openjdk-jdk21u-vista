@@ -43,98 +43,144 @@
 #define WIN_CURRENT_TZ_KEY      "System\\CurrentControlSet\\Control\\TimeZoneInformation"
 
 // GetDynamicTimeZoneInformation
-static BOOL
-CompatReadRegDword(HKEY hKey, LPCWSTR name, DWORD* outVal)
+static __inline BOOL
+CompatReadRegDwordW(HKEY hKey, LPCWSTR name, DWORD *outVal)
 {
-    DWORD type = 0, cb = sizeof(DWORD), val = 0;
-    LONG r = RegQueryValueExW(hKey, name, NULL, &type, (LPBYTE)&val, &cb);
-    if (r == ERROR_SUCCESS && type == REG_DWORD && cb == sizeof(DWORD)) {
+    DWORD type = 0;
+    DWORD cb = sizeof(DWORD);
+    DWORD val = 0;
+
+    if (RegQueryValueExW(hKey, name, NULL, &type, (LPBYTE)&val, &cb) == ERROR_SUCCESS &&
+        type == REG_DWORD && cb == sizeof(DWORD)) {
         *outVal = val;
         return TRUE;
     }
     return FALSE;
 }
 
-static BOOL
+static __inline BOOL
 CompatReadRegSzW(HKEY hKey, LPCWSTR name, LPWSTR buf, DWORD cchBuf)
 {
-    DWORD type = 0, cb = cchBuf * sizeof(WCHAR);
-    LONG r = RegQueryValueExW(hKey, name, NULL, &type, (LPBYTE)buf, &cb);
-    if (r == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ)) {
-        buf[cchBuf - 1] = 0;
+    DWORD type = 0;
+    DWORD cb;
+
+    if (cchBuf == 0) {
+        return FALSE;
+    }
+
+    cb = cchBuf * (DWORD)sizeof(WCHAR);
+    if (RegQueryValueExW(hKey, name, NULL, &type, (LPBYTE)buf, &cb) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        DWORD cchRead = cb / (DWORD)sizeof(WCHAR);
+        buf[(cchRead < cchBuf) ? cchRead : (cchBuf - 1)] = L'\0';
         return TRUE;
     }
     return FALSE;
 }
 
-static DWORD WINAPI
-CompatGetDynamicTimeZoneInformation(PDYNAMIC_TIME_ZONE_INFORMATION pTimeZoneInformation)
+static __inline BOOL
+CompatFindTimeZoneKeyNameW(LPCWSTR standardName, LPWSTR outKeyName, DWORD cchOut)
 {
-    typedef DWORD (WINAPI *PFN_GetDynamicTimeZoneInformation)(PDYNAMIC_TIME_ZONE_INFORMATION);
+    HKEY hZones = NULL;
+    DWORD index = 0;
+    BOOL found = FALSE;
 
-    static PFN_GetDynamicTimeZoneInformation pGetDynamicTimeZoneInformation = NULL;
-    static LONG initState_GDTZI = 0;
+    if (cchOut == 0) {
+        return FALSE;
+    }
 
-    if (InterlockedCompareExchange(&initState_GDTZI, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pGetDynamicTimeZoneInformation = (PFN_GetDynamicTimeZoneInformation)
-                GetProcAddress(hKernel32, "GetDynamicTimeZoneInformation");
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones",
+                      0, KEY_ENUMERATE_SUB_KEYS, &hZones) != ERROR_SUCCESS) {
+        return FALSE;
+    }
+
+    for (;;) {
+        WCHAR subKeyName[256];
+        DWORD cchSubKey = (DWORD)(sizeof(subKeyName) / sizeof(subKeyName[0]));
+        LONG r;
+        HKEY hSubKey = NULL;
+
+        r = RegEnumKeyExW(hZones, index++, subKeyName, &cchSubKey,
+                          NULL, NULL, NULL, NULL);
+        if (r == ERROR_MORE_DATA) {
+            continue;
         }
-        InterlockedExchange(&initState_GDTZI, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_GDTZI, 2, 2) != 2) {
-            SwitchToThread();
+        if (r != ERROR_SUCCESS) {
+            break;
+        }
+
+        if (RegOpenKeyExW(hZones, subKeyName, 0, KEY_QUERY_VALUE, &hSubKey) == ERROR_SUCCESS) {
+            WCHAR stdVal[32];
+            if (CompatReadRegSzW(hSubKey, L"Std", stdVal,
+                                 (DWORD)(sizeof(stdVal) / sizeof(stdVal[0]))) &&
+                lstrcmpW(stdVal, standardName) == 0) {
+                DWORD copyLen = (cchSubKey < cchOut - 1) ? cchSubKey : (cchOut - 1);
+                memcpy(outKeyName, subKeyName, copyLen * sizeof(WCHAR));
+                outKeyName[copyLen] = L'\0';
+                found = TRUE;
+            }
+            RegCloseKey(hSubKey);
+        }
+
+        if (found) {
+            break;
         }
     }
 
-    if (pGetDynamicTimeZoneInformation != NULL) {
-        return pGetDynamicTimeZoneInformation(pTimeZoneInformation);
-    }
+    RegCloseKey(hZones);
+    return found;
+}
+
+static __inline DWORD WINAPI
+CompatGetDynamicTimeZoneInformation_Fallback(
+    PDYNAMIC_TIME_ZONE_INFORMATION pTimeZoneInformation)
+{
+    DWORD savedLastError;
+    TIME_ZONE_INFORMATION tzi;
+    DWORD tt;
+    HKEY hKey = NULL;
 
     if (pTimeZoneInformation == NULL) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return TIME_ZONE_ID_INVALID;
     }
 
-    DWORD saved_le = GetLastError();
-
-    TIME_ZONE_INFORMATION tzi;
-    DWORD tt = GetTimeZoneInformation(&tzi);
+    savedLastError = GetLastError();
+    tt = GetTimeZoneInformation(&tzi);
     if (tt == TIME_ZONE_ID_INVALID) {
         return TIME_ZONE_ID_INVALID;
     }
 
     ZeroMemory(pTimeZoneInformation, sizeof(*pTimeZoneInformation));
 
-    pTimeZoneInformation->Bias = tzi.Bias;
+    pTimeZoneInformation->Bias         = tzi.Bias;
     pTimeZoneInformation->StandardBias = tzi.StandardBias;
     pTimeZoneInformation->DaylightBias = tzi.DaylightBias;
     pTimeZoneInformation->StandardDate = tzi.StandardDate;
     pTimeZoneInformation->DaylightDate = tzi.DaylightDate;
 
-    wcsncpy(pTimeZoneInformation->StandardName, tzi.StandardName,
-            (sizeof(pTimeZoneInformation->StandardName) / sizeof(WCHAR)) - 1);
-    wcsncpy(pTimeZoneInformation->DaylightName, tzi.DaylightName,
-            (sizeof(pTimeZoneInformation->DaylightName) / sizeof(WCHAR)) - 1);
+    memcpy(pTimeZoneInformation->StandardName, tzi.StandardName, sizeof(tzi.StandardName));
+    pTimeZoneInformation->StandardName[(sizeof(pTimeZoneInformation->StandardName) / sizeof(WCHAR)) - 1] = L'\0';
 
-    HKEY hKey = NULL;
+    memcpy(pTimeZoneInformation->DaylightName, tzi.DaylightName, sizeof(tzi.DaylightName));
+    pTimeZoneInformation->DaylightName[(sizeof(pTimeZoneInformation->DaylightName) / sizeof(WCHAR)) - 1] = L'\0';
+
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation",
-                      0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-
+                      0, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS) {
         DWORD v = 0;
-        if (CompatReadRegDword(hKey, L"DynamicDaylightTimeDisabled", &v)) {
-            pTimeZoneInformation->DynamicDaylightTimeDisabled = (v != 0);
-        } else if (CompatReadRegDword(hKey, L"DisableAutoDaylightTimeSet", &v)) {
-            pTimeZoneInformation->DynamicDaylightTimeDisabled = (v != 0);
+
+        if (CompatReadRegDwordW(hKey, L"DynamicDaylightTimeDisabled", &v) ||
+            CompatReadRegDwordW(hKey, L"DisableAutoDaylightTimeSet", &v)) {
+            pTimeZoneInformation->DynamicDaylightTimeDisabled = (BOOLEAN)(v != 0);
         }
 
         CompatReadRegSzW(hKey, L"TimeZoneKeyName",
                          pTimeZoneInformation->TimeZoneKeyName,
                          (DWORD)(sizeof(pTimeZoneInformation->TimeZoneKeyName) / sizeof(WCHAR)));
 
-        if (pTimeZoneInformation->StandardName[0] == 0) {
+        if (pTimeZoneInformation->StandardName[0] == L'\0') {
             CompatReadRegSzW(hKey, L"StandardName",
                              pTimeZoneInformation->StandardName,
                              (DWORD)(sizeof(pTimeZoneInformation->StandardName) / sizeof(WCHAR)));
@@ -143,8 +189,68 @@ CompatGetDynamicTimeZoneInformation(PDYNAMIC_TIME_ZONE_INFORMATION pTimeZoneInfo
         RegCloseKey(hKey);
     }
 
-    SetLastError(saved_le);
+    if (pTimeZoneInformation->TimeZoneKeyName[0] == L'\0' &&
+        pTimeZoneInformation->StandardName[0] != L'\0') {
+        if (!CompatFindTimeZoneKeyNameW(
+                pTimeZoneInformation->StandardName,
+                pTimeZoneInformation->TimeZoneKeyName,
+                (DWORD)(sizeof(pTimeZoneInformation->TimeZoneKeyName) / sizeof(WCHAR)))) {
+            memcpy(pTimeZoneInformation->TimeZoneKeyName,
+                   pTimeZoneInformation->StandardName,
+                   sizeof(pTimeZoneInformation->StandardName));
+        }
+    }
+
+    SetLastError(savedLastError);
     return tt;
+}
+
+static __inline DWORD WINAPI
+CompatGetDynamicTimeZoneInformation(
+    PDYNAMIC_TIME_ZONE_INFORMATION pTimeZoneInformation)
+{
+    typedef DWORD (WINAPI *PFN_GetDynamicTimeZoneInformation)(
+        PDYNAMIC_TIME_ZONE_INFORMATION);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetDynamicTimeZoneInformation pGetDynamicTimeZoneInformation = NULL;
+    PFN_GetDynamicTimeZoneInformation fn =
+        __atomic_load_n(&pGetDynamicTimeZoneInformation, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetDynamicTimeZoneInformation resolved = hKernel32
+            ? (PFN_GetDynamicTimeZoneInformation)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetDynamicTimeZoneInformation")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetDynamicTimeZoneInformation_Fallback;
+        }
+
+        __atomic_store_n(&pGetDynamicTimeZoneInformation, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetDynamicTimeZoneInformation = NULL;
+    PFN_GetDynamicTimeZoneInformation fn =
+        (PFN_GetDynamicTimeZoneInformation)pGetDynamicTimeZoneInformation;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetDynamicTimeZoneInformation")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetDynamicTimeZoneInformation_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetDynamicTimeZoneInformation, resolved);
+        fn = (PFN_GetDynamicTimeZoneInformation)resolved;
+    }
+#endif
+
+    return fn(pTimeZoneInformation);
 }
 // end GetDynamicTimeZoneInformation
 

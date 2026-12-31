@@ -28,257 +28,383 @@
 #include "runtime/os.hpp"
 
 // Condition Variable API stuff
-typedef struct _COMPAT_CV_STATE {
-    CRITICAL_SECTION lock;
-    LONG waiters;
-    LONG was_broadcast;
-    HANDLE sema;
-    HANDLE waiters_done;
-} COMPAT_CV_STATE;
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#ifndef COMPAT_CV_DEFINED
+#define COMPAT_CV_DEFINED
+typedef struct _RTL_CONDITION_VARIABLE {
+    PVOID Ptr;
+} RTL_CONDITION_VARIABLE, *PRTL_CONDITION_VARIABLE;
+typedef RTL_CONDITION_VARIABLE CONDITION_VARIABLE, *PCONDITION_VARIABLE;
+#ifndef CONDITION_VARIABLE_INIT
+#define CONDITION_VARIABLE_INIT {0}
+#endif
+#endif
+#endif
 
-static COMPAT_CV_STATE*
-CompatCvGetState(PCONDITION_VARIABLE cv, BOOL create_if_missing)
+typedef struct _COMPAT_CV_NODE {
+    struct _COMPAT_CV_NODE *prev;
+    struct _COMPAT_CV_NODE *next;
+    HANDLE event;
+    int woken;
+} COMPAT_CV_NODE;
+
+static __inline COMPAT_CV_NODE *
+CompatCvLock(PCONDITION_VARIABLE cv)
 {
-    PVOID p;
-    COMPAT_CV_STATE* s;
-
-    if (cv == NULL) return NULL;
+    unsigned int spins = 0;
 
     for (;;) {
-        p = InterlockedCompareExchangePointer((PVOID*)&cv->Ptr, NULL, NULL);
-        if (p == NULL) break;
-        if (p != (PVOID)1) return (COMPAT_CV_STATE*)p;
-        SwitchToThread();
-    }
-
-    if (!create_if_missing) return NULL;
-
-    if (InterlockedCompareExchangePointer((PVOID*)&cv->Ptr, (PVOID)1, NULL) != NULL) {
-        for (;;) {
-            p = InterlockedCompareExchangePointer((PVOID*)&cv->Ptr, NULL, NULL);
-            if (p != (PVOID)1) break;
-            SwitchToThread();
+        ULONG_PTR cur = (ULONG_PTR)InterlockedCompareExchangePointer(&cv->Ptr, NULL, NULL);
+        while ((cur & (ULONG_PTR)1) == 0) {
+            ULONG_PTR prev = (ULONG_PTR)InterlockedCompareExchangePointer(
+                &cv->Ptr, (PVOID)(cur | (ULONG_PTR)1), (PVOID)cur);
+            if (prev == cur) {
+                return (COMPAT_CV_NODE *)cur;
+            }
+            cur = prev;
         }
-        return (p && p != (PVOID)1) ? (COMPAT_CV_STATE*)p : NULL;
+        if (spins < 32) {
+            spins++;
+            YieldProcessor();
+        } else if (!SwitchToThread()) {
+            Sleep(1);
+        }
     }
-
-    s = (COMPAT_CV_STATE*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*s));
-    if (s == NULL) {
-        InterlockedExchangePointer((PVOID*)&cv->Ptr, NULL);
-        return NULL;
-    }
-
-    InitializeCriticalSection(&s->lock);
-
-    s->sema = CreateSemaphore(NULL, 0, 0x7fffffff, NULL);
-    s->waiters_done = CreateEvent(NULL, FALSE, FALSE, NULL);
-
-    if (s->sema == NULL || s->waiters_done == NULL) {
-        if (s->sema) CloseHandle(s->sema);
-        if (s->waiters_done) CloseHandle(s->waiters_done);
-        DeleteCriticalSection(&s->lock);
-        HeapFree(GetProcessHeap(), 0, s);
-        InterlockedExchangePointer((PVOID*)&cv->Ptr, NULL);
-        return NULL;
-    }
-
-    InterlockedExchangePointer((PVOID*)&cv->Ptr, s);
-    return s;
 }
 
-static DWORD WINAPI
-CompatSleepConditionVariableCS_Worker(LPVOID)
+static __inline void
+CompatCvUnlock(PCONDITION_VARIABLE cv, COMPAT_CV_NODE *head)
 {
-    return 0;
+    InterlockedExchangePointer(&cv->Ptr, (PVOID)head);
 }
 
 // InitializeConditionVariable
-static VOID WINAPI
+static __inline VOID WINAPI
+CompatInitializeConditionVariable_Fallback(PCONDITION_VARIABLE ConditionVariable)
+{
+    if (ConditionVariable != NULL) {
+        ConditionVariable->Ptr = NULL;
+    }
+}
+
+static __inline VOID WINAPI
 CompatInitializeConditionVariable(PCONDITION_VARIABLE ConditionVariable)
 {
     typedef VOID (WINAPI *PFN_InitializeConditionVariable)(PCONDITION_VARIABLE);
-
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
     static PFN_InitializeConditionVariable pInitializeConditionVariable = NULL;
-    static LONG initState_ICV = 0;
+    PFN_InitializeConditionVariable fn =
+        __atomic_load_n(&pInitializeConditionVariable, __ATOMIC_ACQUIRE);
 
-    if (InterlockedCompareExchange(&initState_ICV, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pInitializeConditionVariable = (PFN_InitializeConditionVariable)
-                GetProcAddress(hKernel32, "InitializeConditionVariable");
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_InitializeConditionVariable resolved = hKernel32
+            ? (PFN_InitializeConditionVariable)(void (*)(void))GetProcAddress(
+                  hKernel32, "InitializeConditionVariable")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatInitializeConditionVariable_Fallback;
         }
-        InterlockedExchange(&initState_ICV, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_ICV, 2, 2) != 2) {
-            SwitchToThread();
+
+        __atomic_store_n(&pInitializeConditionVariable, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pInitializeConditionVariable = NULL;
+    PFN_InitializeConditionVariable fn =
+        (PFN_InitializeConditionVariable)pInitializeConditionVariable;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "InitializeConditionVariable")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatInitializeConditionVariable_Fallback;
         }
-    }
 
-    if (pInitializeConditionVariable != NULL) {
-        pInitializeConditionVariable(ConditionVariable);
-        return;
+        InterlockedExchangePointer(&pInitializeConditionVariable, resolved);
+        fn = (PFN_InitializeConditionVariable)resolved;
     }
+#endif
 
-    if (ConditionVariable != NULL) {
-        InterlockedExchangePointer((PVOID*)&ConditionVariable->Ptr, NULL);
-    }
+    fn(ConditionVariable);
 }
 // end InitializeConditionVariable
 
 // WakeConditionVariable
-static VOID WINAPI
-CompatWakeConditionVariable(PCONDITION_VARIABLE ConditionVariable)
+static __inline VOID WINAPI
+CompatWakeConditionVariable_Fallback(PCONDITION_VARIABLE ConditionVariable)
 {
-    typedef VOID (WINAPI *PFN_WakeConditionVariable)(PCONDITION_VARIABLE);
+    COMPAT_CV_NODE *head;
 
-    static PFN_WakeConditionVariable pWakeConditionVariable = NULL;
-    static LONG initState_WCV = 0;
-
-    if (InterlockedCompareExchange(&initState_WCV, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pWakeConditionVariable = (PFN_WakeConditionVariable)
-                GetProcAddress(hKernel32, "WakeConditionVariable");
-        }
-        InterlockedExchange(&initState_WCV, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_WCV, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pWakeConditionVariable != NULL) {
-        pWakeConditionVariable(ConditionVariable);
+    if (ConditionVariable == NULL) {
         return;
     }
 
-    COMPAT_CV_STATE* s = CompatCvGetState(ConditionVariable, FALSE);
-    if (s == NULL) return;
-
-    EnterCriticalSection(&s->lock);
-    LONG have = s->waiters;
-    LeaveCriticalSection(&s->lock);
-
-    if (have > 0) {
-        ReleaseSemaphore(s->sema, 1, NULL);
+    if (InterlockedCompareExchangePointer(&ConditionVariable->Ptr, NULL, NULL) == NULL) {
+        return;
     }
+
+    head = CompatCvLock(ConditionVariable);
+    if (head != NULL) {
+        COMPAT_CV_NODE *node = head;
+        head = node->next;
+        if (head != NULL) {
+            head->prev = NULL;
+        }
+        node->prev = NULL;
+        node->next = NULL;
+        node->woken = 1;
+        SetEvent(node->event);
+    }
+    CompatCvUnlock(ConditionVariable, head);
+}
+
+static __inline VOID WINAPI
+CompatWakeConditionVariable(PCONDITION_VARIABLE ConditionVariable)
+{
+    typedef VOID (WINAPI *PFN_WakeConditionVariable)(PCONDITION_VARIABLE);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_WakeConditionVariable pWakeConditionVariable = NULL;
+    PFN_WakeConditionVariable fn =
+        __atomic_load_n(&pWakeConditionVariable, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_WakeConditionVariable resolved = hKernel32
+            ? (PFN_WakeConditionVariable)(void (*)(void))GetProcAddress(
+                  hKernel32, "WakeConditionVariable")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatWakeConditionVariable_Fallback;
+        }
+
+        __atomic_store_n(&pWakeConditionVariable, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pWakeConditionVariable = NULL;
+    PFN_WakeConditionVariable fn =
+        (PFN_WakeConditionVariable)pWakeConditionVariable;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "WakeConditionVariable")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatWakeConditionVariable_Fallback;
+        }
+
+        InterlockedExchangePointer(&pWakeConditionVariable, resolved);
+        fn = (PFN_WakeConditionVariable)resolved;
+    }
+#endif
+
+    fn(ConditionVariable);
 }
 // end WakeConditionVariable
 
 // WakeAllConditionVariable
-static VOID WINAPI
-CompatWakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable)
+static __inline VOID WINAPI
+CompatWakeAllConditionVariable_Fallback(PCONDITION_VARIABLE ConditionVariable)
 {
-    typedef VOID (WINAPI *PFN_WakeAllConditionVariable)(PCONDITION_VARIABLE);
+    COMPAT_CV_NODE *node;
 
-    static PFN_WakeAllConditionVariable pWakeAllConditionVariable = NULL;
-    static LONG initState_WACV = 0;
-
-    if (InterlockedCompareExchange(&initState_WACV, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pWakeAllConditionVariable = (PFN_WakeAllConditionVariable)
-                GetProcAddress(hKernel32, "WakeAllConditionVariable");
-        }
-        InterlockedExchange(&initState_WACV, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_WACV, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pWakeAllConditionVariable != NULL) {
-        pWakeAllConditionVariable(ConditionVariable);
+    if (ConditionVariable == NULL) {
         return;
     }
 
-    COMPAT_CV_STATE* s = CompatCvGetState(ConditionVariable, FALSE);
-    if (s == NULL) return;
-
-    EnterCriticalSection(&s->lock);
-    LONG n = s->waiters;
-    if (n > 0) {
-        s->was_broadcast = 1;
-        ResetEvent(s->waiters_done);
-        ReleaseSemaphore(s->sema, n, NULL);
-        LeaveCriticalSection(&s->lock);
-
-        WaitForSingleObject(s->waiters_done, INFINITE);
-
-        EnterCriticalSection(&s->lock);
-        s->was_broadcast = 0;
+    if (InterlockedCompareExchangePointer(&ConditionVariable->Ptr, NULL, NULL) == NULL) {
+        return;
     }
-    LeaveCriticalSection(&s->lock);
+
+    node = CompatCvLock(ConditionVariable);
+    while (node != NULL) {
+        COMPAT_CV_NODE *next = node->next;
+        node->prev = NULL;
+        node->next = NULL;
+        node->woken = 1;
+        SetEvent(node->event);
+        node = next;
+    }
+    CompatCvUnlock(ConditionVariable, NULL);
+}
+
+static __inline VOID WINAPI
+CompatWakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable)
+{
+    typedef VOID (WINAPI *PFN_WakeAllConditionVariable)(PCONDITION_VARIABLE);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_WakeAllConditionVariable pWakeAllConditionVariable = NULL;
+    PFN_WakeAllConditionVariable fn =
+        __atomic_load_n(&pWakeAllConditionVariable, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_WakeAllConditionVariable resolved = hKernel32
+            ? (PFN_WakeAllConditionVariable)(void (*)(void))GetProcAddress(
+                  hKernel32, "WakeAllConditionVariable")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatWakeAllConditionVariable_Fallback;
+        }
+
+        __atomic_store_n(&pWakeAllConditionVariable, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pWakeAllConditionVariable = NULL;
+    PFN_WakeAllConditionVariable fn =
+        (PFN_WakeAllConditionVariable)pWakeAllConditionVariable;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "WakeAllConditionVariable")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatWakeAllConditionVariable_Fallback;
+        }
+
+        InterlockedExchangePointer(&pWakeAllConditionVariable, resolved);
+        fn = (PFN_WakeAllConditionVariable)resolved;
+    }
+#endif
+
+    fn(ConditionVariable);
 }
 // end WakeAllConditionVariable
 
 // SleepConditionVariableCS
-static BOOL WINAPI
-CompatSleepConditionVariableCS(PCONDITION_VARIABLE ConditionVariable,
-                               PCRITICAL_SECTION   CriticalSection,
-                               DWORD              dwMilliseconds)
+static __inline BOOL WINAPI
+CompatSleepConditionVariableCS_Fallback(
+    PCONDITION_VARIABLE ConditionVariable,
+    PCRITICAL_SECTION CriticalSection,
+    DWORD dwMilliseconds)
 {
-    typedef BOOL (WINAPI *PFN_SleepConditionVariableCS)(PCONDITION_VARIABLE, PCRITICAL_SECTION, DWORD);
-
-    static PFN_SleepConditionVariableCS pSleepConditionVariableCS = NULL;
-    static LONG initState_SCVCS = 0;
-
-    if (InterlockedCompareExchange(&initState_SCVCS, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pSleepConditionVariableCS = (PFN_SleepConditionVariableCS)
-                GetProcAddress(hKernel32, "SleepConditionVariableCS");
-        }
-        InterlockedExchange(&initState_SCVCS, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_SCVCS, 2, 2) != 2) {
-            SwitchToThread();
-        }
-    }
-
-    if (pSleepConditionVariableCS != NULL) {
-        return pSleepConditionVariableCS(ConditionVariable, CriticalSection, dwMilliseconds);
-    }
+    COMPAT_CV_NODE node;
+    COMPAT_CV_NODE *head;
+    DWORD waitResult;
+    DWORD waitError = ERROR_SUCCESS;
+    int wasWoken;
 
     if (ConditionVariable == NULL || CriticalSection == NULL) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    COMPAT_CV_STATE* s = CompatCvGetState(ConditionVariable, TRUE);
-    if (s == NULL) {
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-
-    EnterCriticalSection(&s->lock);
-    s->waiters++;
-    LeaveCriticalSection(&s->lock);
-
-    LeaveCriticalSection(CriticalSection);
-
-    DWORD wr = WaitForSingleObject(s->sema, dwMilliseconds);
-
-    EnterCriticalSection(&s->lock);
-    s->waiters--;
-    BOOL last = (s->was_broadcast != 0 && s->waiters == 0);
-    LeaveCriticalSection(&s->lock);
-
-    if (last) {
-        SetEvent(s->waiters_done);
-    }
-
-    EnterCriticalSection(CriticalSection);
-
-    if (wr == WAIT_OBJECT_0) {
-        return TRUE;
-    }
-    if (wr == WAIT_TIMEOUT) {
+    if (dwMilliseconds == 0) {
+        LeaveCriticalSection(CriticalSection);
+        EnterCriticalSection(CriticalSection);
         SetLastError(ERROR_TIMEOUT);
         return FALSE;
     }
 
+    node.event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (node.event == NULL) {
+        return FALSE;
+    }
+    node.woken = 0;
+
+    head = CompatCvLock(ConditionVariable);
+    node.prev = NULL;
+    node.next = head;
+    if (head != NULL) {
+        head->prev = &node;
+    }
+    CompatCvUnlock(ConditionVariable, &node);
+
+    LeaveCriticalSection(CriticalSection);
+
+    waitResult = WaitForSingleObject(node.event, dwMilliseconds);
+    if (waitResult == WAIT_FAILED) {
+        waitError = GetLastError();
+    }
+
+    head = CompatCvLock(ConditionVariable);
+    wasWoken = node.woken;
+    if (!wasWoken) {
+        if (node.prev != NULL) {
+            node.prev->next = node.next;
+        } else {
+            head = node.next;
+        }
+        if (node.next != NULL) {
+            node.next->prev = node.prev;
+        }
+    }
+    CompatCvUnlock(ConditionVariable, head);
+
+    CloseHandle(node.event);
+    EnterCriticalSection(CriticalSection);
+
+    if (wasWoken || waitResult == WAIT_OBJECT_0) {
+        return TRUE;
+    }
+    if (waitResult == WAIT_TIMEOUT) {
+        SetLastError(ERROR_TIMEOUT);
+    } else if (waitResult == WAIT_FAILED) {
+        SetLastError(waitError);
+    }
     return FALSE;
+}
+
+static __inline BOOL WINAPI
+CompatSleepConditionVariableCS(
+    PCONDITION_VARIABLE ConditionVariable,
+    PCRITICAL_SECTION CriticalSection,
+    DWORD dwMilliseconds)
+{
+    typedef BOOL (WINAPI *PFN_SleepConditionVariableCS)(
+        PCONDITION_VARIABLE, PCRITICAL_SECTION, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_SleepConditionVariableCS pSleepConditionVariableCS = NULL;
+    PFN_SleepConditionVariableCS fn =
+        __atomic_load_n(&pSleepConditionVariableCS, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_SleepConditionVariableCS resolved = hKernel32
+            ? (PFN_SleepConditionVariableCS)(void (*)(void))GetProcAddress(
+                  hKernel32, "SleepConditionVariableCS")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatSleepConditionVariableCS_Fallback;
+        }
+
+        __atomic_store_n(&pSleepConditionVariableCS, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pSleepConditionVariableCS = NULL;
+    PFN_SleepConditionVariableCS fn =
+        (PFN_SleepConditionVariableCS)pSleepConditionVariableCS;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "SleepConditionVariableCS")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatSleepConditionVariableCS_Fallback;
+        }
+
+        InterlockedExchangePointer(&pSleepConditionVariableCS, resolved);
+        fn = (PFN_SleepConditionVariableCS)resolved;
+    }
+#endif
+
+    return fn(ConditionVariable, CriticalSection, dwMilliseconds);
 }
 // end SleepConditionVariableCS
 // end Condition Variable API stuff

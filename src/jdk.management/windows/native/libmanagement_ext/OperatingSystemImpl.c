@@ -55,61 +55,75 @@
 typedef unsigned __int32 juint;
 typedef unsigned __int64 julong;
 
-// GetTickCount64
-static ULONGLONG WINAPI
+// GetTickCount64 
+static __inline ULONGLONG WINAPI
+CompatGetTickCount64_Fallback(void)
+{
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    typedef struct {
+        ULONG LowPart;
+        LONG High1Time;
+        LONG High2Time;
+    } COMPAT_KSYSTEM_TIME;
+
+    const volatile COMPAT_KSYSTEM_TIME *interruptTime =
+        (const volatile COMPAT_KSYSTEM_TIME *)(ULONG_PTR)0x7FFE0008;
+    LONG high1, high2;
+    ULONG low;
+
+    do {
+        high1 = interruptTime->High1Time;
+        low   = interruptTime->LowPart;
+        high2 = interruptTime->High2Time;
+    } while (high1 != high2);
+
+    return ((((ULONGLONG)(ULONG)high1) << 32) | (ULONGLONG)low) / 10000ULL;
+#else
+    return (ULONGLONG)GetTickCount();
+#endif
+}
+
+static __inline ULONGLONG WINAPI
 CompatGetTickCount64(void)
 {
     typedef ULONGLONG (WINAPI *PFN_GetTickCount64)(VOID);
-
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
     static PFN_GetTickCount64 pGetTickCount64 = NULL;
-    static LONG initState_GTC64 = 0;
+    PFN_GetTickCount64 fn = __atomic_load_n(&pGetTickCount64, __ATOMIC_ACQUIRE);
 
-    static LONG lock_GTC64 = 0;
-    static DWORD lastLow_GTC64 = 0;
-    static DWORD high32_GTC64 = 0;
-    static LONG haveState_GTC64 = 0;
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetTickCount64 resolved = hKernel32
+            ? (PFN_GetTickCount64)(void (*)(void))GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
 
-    if (InterlockedCompareExchange(&initState_GTC64, 1, 0) == 0) {
-        HMODULE hKernel32 = GetModuleHandle(TEXT("KERNEL32.DLL"));
-        if (hKernel32) {
-            pGetTickCount64 = (PFN_GetTickCount64)
-                GetProcAddress(hKernel32, "GetTickCount64");
+        if (resolved == NULL) {
+            resolved = CompatGetTickCount64_Fallback;
         }
-        InterlockedExchange(&initState_GTC64, 2);
-    } else {
-        while (InterlockedCompareExchange(&initState_GTC64, 2, 2) != 2) {
-            SwitchToThread();
+
+        __atomic_store_n(&pGetTickCount64, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetTickCount64 = NULL;
+    PFN_GetTickCount64 fn = (PFN_GetTickCount64)pGetTickCount64;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetTickCount64_Fallback;
         }
+
+        InterlockedExchangePointer(&pGetTickCount64, resolved);
+        fn = (PFN_GetTickCount64)resolved;
     }
+#endif
 
-    if (pGetTickCount64 != NULL) {
-        return pGetTickCount64();
-    }
-
-    while (InterlockedCompareExchange(&lock_GTC64, 1, 0) != 0) {
-        SwitchToThread();
-    }
-
-    DWORD now = GetTickCount();
-
-    if (haveState_GTC64 == 0) {
-        lastLow_GTC64 = now;
-        high32_GTC64 = 0;
-        haveState_GTC64 = 1;
-        InterlockedExchange(&lock_GTC64, 0);
-        return (ULONGLONG)now;
-    }
-
-    if (now < lastLow_GTC64) {
-        high32_GTC64++;
-    }
-
-    lastLow_GTC64 = now;
-
-    ULONGLONG result = (((ULONGLONG)high32_GTC64) << 32) | (ULONGLONG)now;
-
-    InterlockedExchange(&lock_GTC64, 0);
-    return result;
+    return fn();
 }
 // end GetTickCount64
 
